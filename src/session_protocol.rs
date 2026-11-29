@@ -150,8 +150,10 @@ pub enum ServerMessage {
         #[serde(default, skip_serializing_if = "is_false")]
         incomplete: bool,
     },
+    /// Private, read-only result. Never replay this frame or treat it as an apply token.
     CompactionPreview {
         request_id: String,
+        /// Discard the draft if last applied sequence is newer, now or at any later event.
         through_seq: u64,
         evicted_turns: usize,
         summary: String,

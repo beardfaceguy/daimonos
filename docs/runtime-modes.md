@@ -63,7 +63,11 @@ If compaction is disabled or no turns qualify, no summary request is sent.
 Use Up/Down to read the private draft. Press Esc or `q` to discard it, or to
 cancel a request in flight. Disconnect also cancels pending work. Other clients
 can still prompt. If the session changes, discard the preview and request a new
-one. A completed provider response counts toward usage even if discarded. A
+one. Protocol clients must compare the private `compaction_preview.through_seq`
+with the last applied session event, both on receipt and after subsequent events.
+Never display a draft once a greater sequence was applied. Drop a draft on loss
+of synchronization or reattachment. This watermark is not an apply token.
+A completed provider response counts toward usage even if discarded. A
 cancel or timeout before the response may still incur provider charges. Daimonos
 cannot determine this usage without a response. Local cancellation cannot recall
 work already sent to the provider. The draft is not a transcript event,

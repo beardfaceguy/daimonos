@@ -4605,7 +4605,11 @@ mod tests {
             assert!(matches!(client.recv().await,Some(ServerMessage::CommandResult{changed:false,..})));
             assert!(!core.preview_is_active());
             assert_eq!(core.session.lock().await.history().len(),2);
+            // Reacquire immediately after cancel. Detaching must also drop the new permit.
+            client.send(ClientMessage::PreviewCompaction{request_id:"preview-2".into()}).await.unwrap();
+            while !core.preview_is_active() {tokio::task::yield_now().await;}
             client.send(ClientMessage::Detach).await.unwrap();server.await.unwrap().unwrap();
+            assert!(!core.preview_is_active());
         }).await.expect("preview blocked the connection or leaked its permit");
     }
 

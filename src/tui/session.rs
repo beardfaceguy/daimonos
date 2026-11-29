@@ -763,6 +763,7 @@ impl TuiSession {
             SessionControllerEvent::StateChanged { mut state, outcome } => {
                 match &outcome {
                     SessionClientOutcome::RequestedSync { expected_seq } => {
+                        self.preview = None;
                         self.sync_target =
                             Some(self.sync_target.unwrap_or_default().max(*expected_seq));
                     }
@@ -793,7 +794,7 @@ impl TuiSession {
                         if self.pending_request_ids.remove(request_id) == Some("preview_compaction")
                         {
                             self.pending_operations.remove("preview_compaction");
-                            if state.last_seq() > *through_seq {
+                            if self.sync_target.is_some() || state.last_seq() > *through_seq {
                                 self.preview = None;
                                 state.push_system_message(
                                     "Session changed; request another preview.",
@@ -2411,6 +2412,48 @@ mod tests {
         .expect("overflow failure should reach the TUI");
         assert!(message.contains("event queue overflowed"));
         session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn correlated_compaction_preview_failure_closes_panel() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (server, controller) = controller();
+            let attach = tokio::spawn(async move {
+                TuiSession::attach(controller, Duration::from_secs(1)).await
+            });
+            accept_attach(&server, "session").await;
+            let mut session = attach.await.unwrap().unwrap();
+            session
+                .try_send(SessionControllerCommand::PreviewCompaction)
+                .unwrap();
+            let Some(ClientMessage::PreviewCompaction { request_id }) =
+                server.recv().await.unwrap()
+            else {
+                panic!("expected preview")
+            };
+            server
+                .send(&ServerMessage::Error {
+                    request_id: Some(request_id),
+                    code: "preview_stale".into(),
+                    message: "No compaction was applied.".into(),
+                })
+                .await
+                .unwrap();
+            while session.preview.is_some() {
+                session.next_update().await;
+            }
+            assert!(!session
+                .pending_operations
+                .contains_key("preview_compaction"));
+            assert!(session
+                .state()
+                .transcript()
+                .iter()
+                .any(|r| r.text.contains("preview_stale")));
+            session.shutdown().await;
+        })
+        .await
+        .expect("preview error deadline");
     }
 
     #[tokio::test]
