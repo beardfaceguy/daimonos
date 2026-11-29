@@ -4574,6 +4574,9 @@ mod tests {
             while !core.preview_is_active() {tokio::task::yield_now().await;}
             // A speculative summary is single-flight, but other attachments may start a turn.
             drop(core.begin_turn().expect("preview must not block other users"));
+            for expected in [crate::session_protocol::TurnStatus::Running, crate::session_protocol::TurnStatus::Idle] {
+                assert!(matches!(client.recv().await,Some(ServerMessage::Event{event:SessionEvent::TurnStatusChanged{status},..}) if status==expected));
+            }
             client.send(ClientMessage::Ping).await.unwrap();
             assert!(matches!(client.recv().await,Some(ServerMessage::Pong)));
             client.send(ClientMessage::GetUsage{request_id:"usage".into()}).await.unwrap();
