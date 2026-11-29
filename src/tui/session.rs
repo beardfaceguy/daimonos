@@ -1042,14 +1042,12 @@ mod tests {
             panic!("expected attach");
         };
         assert_eq!(client.kind, ClientKind::Terminal);
+        let mut ack = serde_json::json!({"type":"attach_ok", "protocol_version":PROTOCOL_VERSION, "session_id":session_id, "granted_capabilities":interactive_capabilities(), "seq":0});
+        if enabled {
+            ack["compaction_preview"] = true.into();
+        } // Older v3 daemons omit the field entirely.
         server
-            .send(&ServerMessage::AttachOk {
-                compaction_preview: enabled,
-                protocol_version: PROTOCOL_VERSION,
-                session_id: session_id.to_string(),
-                granted_capabilities: interactive_capabilities(),
-                seq: 0,
-            })
+            .send(&serde_json::from_value(ack).unwrap())
             .await
             .unwrap();
         server
@@ -2430,7 +2428,9 @@ mod tests {
             accept_attach_with_preview(&server,"old",false).await;
             let mut session=attach.await.unwrap().unwrap();
             session.try_send(SessionControllerCommand::PreviewCompaction).unwrap();
-            while session.preview.is_some(){assert!(matches!(session.next_update().await,TuiSessionUpdate::Updated));}
+            assert!(session.preview.is_some());
+            assert!(matches!(session.next_update().await,TuiSessionUpdate::Updated));
+            assert!(session.preview.is_none());
             assert!(session.state().transcript().iter().any(|r|r.text.contains("does not offer compaction preview")));
             session.try_send(SessionControllerCommand::Prompt{text:"ordinary turn".into()}).unwrap();
             assert!(matches!(server.recv().await.unwrap(),Some(ClientMessage::Prompt{text,..}) if text=="ordinary turn"));
