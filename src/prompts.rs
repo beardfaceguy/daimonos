@@ -349,6 +349,15 @@ pub async fn agent_system_for_workspace(
     cfg: &Config,
     workspace: Option<&std::path::Path>,
 ) -> String {
+    assembled_agent_prompt(cfg, workspace).await.0
+}
+
+/// Measure appended sections at assembly, including their separators. Do not infer
+/// section boundaries from prompt contents or repeat workspace discovery for /context.
+pub async fn assembled_agent_prompt(
+    cfg: &Config,
+    workspace: Option<&std::path::Path>,
+) -> (String, crate::context_metrics::SystemSections) {
     let mut prompt = resolve(
         "agent_system",
         cfg.prompts.agent_system.as_deref(),
@@ -356,9 +365,11 @@ pub async fn agent_system_for_workspace(
         cfg,
     )
     .await;
+    let base = prompt.len();
     if let Some(additional) = cfg.prompts.additional_agent_instructions.as_deref() {
         append_prompt_section(&mut prompt, additional);
     }
+    let after_instructions = prompt.len();
     if let Some(workspace) = workspace {
         let workspace = workspace.to_path_buf();
         let skills = cfg.agent.skills.clone();
@@ -389,7 +400,11 @@ pub async fn agent_system_for_workspace(
             Err(error) => eprintln!("daimonos: Agent Skills discovery failed: {error}"),
         }
     }
-    prompt
+    let sizes = crate::context_metrics::SystemSections {
+        instructions: after_instructions - base,
+        skills: prompt.len() - after_instructions,
+    };
+    (prompt, sizes)
 }
 
 fn append_prompt_section(prompt: &mut String, section: &str) {
@@ -753,7 +768,19 @@ mod tests {
         let mut cfg = Config::default();
         cfg.prompts.skill_catalog = Some(override_path.to_string_lossy().to_string());
 
-        let prompt = agent_system_for_workspace(&cfg, Some(workspace.path())).await;
+        cfg.prompts.additional_agent_instructions = Some("MY RULES".into());
+        let (prompt, sections) = assembled_agent_prompt(&cfg, Some(workspace.path())).await;
+        let appended = prompt.strip_prefix(AGENT_SYSTEM_DEFAULT).unwrap();
+        let (through_rules, _) = appended.split_once("MY RULES").unwrap();
+        assert_eq!(
+            sections.instructions,
+            through_rules.len() + "MY RULES".len()
+        );
+        assert_eq!(
+            sections.skills,
+            prompt.len() - AGENT_SYSTEM_DEFAULT.len() - sections.instructions
+        );
+        assert!(sections.skills > 0);
         assert!(prompt.contains("CUSTOM SKILL INTRO"));
         assert!(prompt.contains("`review`: Review safely"));
         assert!(!prompt.contains("PRIVATE SKILL BODY"));

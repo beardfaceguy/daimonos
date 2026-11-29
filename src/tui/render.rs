@@ -37,6 +37,7 @@ pub const MIN_COMPOSER_HEIGHT: u16 = 3;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RenderOptions {
+    pub context_panel: Option<u16>,
     pub no_color: bool,
     pub scroll_from_bottom: usize,
     /// True while the TUI is in vim-style scroll mode; draws the `-- SCROLL --`
@@ -90,6 +91,9 @@ pub fn render_with_options(
     // lands on the status line at common terminal heights, and the status is
     // meant to stay readable while an approval is pending. Keeping it inside
     // the transcript also leaves the composer visible.
+    if let Some(offset) = options.context_panel {
+        render_context_panel(state, area, buf, offset);
+    }
     render_approval_modal(state, chunks[0], buf, options.allow_always_granted);
     if options.no_color {
         for cell in &mut buf.content {
@@ -237,6 +241,74 @@ fn render_scroll_mode_indicator(area: Rect, buf: &mut Buffer) {
     Paragraph::new(Line::from(LABEL))
         .style(Style::default().fg(Color::Black).bg(Color::Yellow))
         .render(rect, buf);
+}
+
+fn render_context_panel(state: &ViewState, area: Rect, buf: &mut Buffer, offset: u16) {
+    let mut rows = Vec::new();
+    if let Some((usage, breakdown)) = state
+        .context_usage()
+        .and_then(|u| Some((u, u.last_request.as_ref()?)))
+    {
+        let total = breakdown.total();
+        rows.push(format!(
+            "{}: {total} prompt tokens ({})",
+            if usage.estimated {
+                "Prompt preview"
+            } else {
+                "Last request"
+            },
+            if breakdown.measured {
+                "provider"
+            } else {
+                "estimated"
+            }
+        ));
+        for (label, tokens) in breakdown.rows() {
+            let share = usage
+                .model_context_window
+                .filter(|w| *w > 0)
+                .map(|w| format!(" ({:.1}% of window)", 100.0 * tokens as f64 / w as f64))
+                .unwrap_or_default();
+            rows.push(format!("{label}: ~{tokens}{share}"));
+        }
+        rows.push(format!("Output reserve: {}", usage.output_reservation));
+        if let (Some(window), Some((free, buffer))) = (
+            usage.model_context_window,
+            usage.remaining_for_prompt(total),
+        ) {
+            rows.push(format!("Window: {window}"));
+            rows.push(format!("Compaction buffer: {buffer}"));
+            let over = total
+                .saturating_add(usage.output_reservation)
+                .saturating_sub(window);
+            rows.push(if over > 0 {
+                format!("Over budget: {over}")
+            } else {
+                format!("Free before threshold: {free}")
+            });
+        } else {
+            rows.push("Window and free space unknown".into());
+        }
+        if let Some(high) = usage.compaction_high_water_tokens {
+            rows.push(format!(
+                "{} until auto-compact (threshold {high})",
+                high.saturating_sub(total)
+            ));
+        }
+    } else {
+        rows.push("No last-request breakdown available.".into());
+    }
+    let modal = centered_rect(72, rows.len() as u16 + 2, area);
+    let max_scroll = (rows.len() as u16).saturating_sub(modal.height.saturating_sub(2));
+    Clear.render(modal, buf);
+    Paragraph::new(rows.join("\n"))
+        .scroll((offset.min(max_scroll), 0))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Context | Up/Down | Esc to close "),
+        )
+        .render(modal, buf);
 }
 
 fn render_status(state: &ViewState, area: Rect, buf: &mut Buffer) {
@@ -851,6 +923,50 @@ mod tests {
         assert!(out.contains("running"), "turn label missing:\n{out}");
         assert!(out.contains("ctx"), "ctx usage missing:\n{out}");
         assert!(out.contains("sess-xyz"), "session id missing:\n{out}");
+    }
+
+    #[test]
+    fn context_panel_keeps_estimated_rows_separate_from_provider_total_and_budget() {
+        use crate::context_metrics::{measure_context, ContextBreakdown};
+        use crate::providers::{Context, Message};
+        let request = Context {
+            system: Some("abcd".into()),
+            tools: vec![],
+            messages: vec![Message::user("12345678")],
+            stable_prefix_len: 0,
+        };
+        let mut usage = ContextUsage::new(40, Some(100), 20, Some(70));
+        usage.last_request = Some(Box::new(ContextBreakdown::from_request(
+            &measure_context(&request),
+            Some(30),
+            Default::default(),
+        )));
+        let mut state = ViewState::new("test");
+        state.apply_event(1, SessionEvent::ContextUsageChanged { usage });
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        render_with_options(
+            &state,
+            "",
+            area,
+            &mut buf,
+            RenderOptions {
+                context_panel: Some(0),
+                ..Default::default()
+            },
+        );
+        let text = buffer_to_string(&buf);
+        for expected in [
+            "30 prompt tokens (provider)",
+            "System prompt: ~10 (10.0%",
+            "User messages: ~20 (20.0%",
+            "Output reserve: 20",
+            "Compaction buffer: 10",
+            "Free before threshold: 40",
+            "40 until auto-compact",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
     }
 
     #[test]

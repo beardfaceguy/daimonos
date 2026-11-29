@@ -35,6 +35,23 @@ describe the selected runtime unambiguously.
 explicitly forces one-shot output when flags are composed; without
 `--interactive`, one-shot mode remains the default.
 
+## Inspecting the interactive session context
+
+In the daemon-backed TUI, enter `/context`. Use Up or Down to scroll. Press Esc,
+Enter, or `q` to close. The command does not contact the provider, change history,
+or trigger compaction. A pending approval still takes precedence.
+
+The preview estimates the assembled prompt before the first request. After a
+turn the panel describes the final request, **not** cumulative usage or the
+reply that followed it. A provider prompt total includes cached input once.
+When the provider does not report a prompt count, the panel uses a byte-based
+estimate. Each `~` row is approximate even when the total is measured. The panel
+separates base system text, appended instructions, and the skill catalog. Tool rows
+count only schemas present in the request; MCP tools use the `mcp__` namespace.
+Budget rows separate unused input space below the threshold from the remaining
+compaction buffer above it. Neither includes reserved output space. The existing status
+meter can include the reply and uses the effective input budget as its denominator.
+
 ## Previewing compaction in the interactive TUI
 
 On a trusted local interactive connection, `/compact` requests **one** summary

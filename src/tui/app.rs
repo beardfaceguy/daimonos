@@ -296,6 +296,22 @@ async fn run_event_loop(
                     draw_tui(terminal, composer, scroll, no_color, session, mode)?;
                     continue;
                 }
+                if let Some(offset) = session.context_panel.as_mut() {
+                    match key.code {
+                        KeyCode::Up => *offset = offset.saturating_sub(1),
+                        KeyCode::Down => {
+                            *offset = offset
+                                .saturating_add(1)
+                                .min(crate::context_metrics::ContextBreakdown::MAX_PANEL_ROWS)
+                        }
+                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                            session.context_panel = None
+                        }
+                        _ => {}
+                    }
+                    draw_tui(terminal, composer, scroll, no_color, session, mode)?;
+                    continue;
+                }
                 if key.code == KeyCode::Esc {
                     mode = match mode {
                         InputMode::Insert => InputMode::Scroll,
@@ -333,7 +349,7 @@ async fn run_event_loop(
                 }
             }
             Event::Paste(text) => {
-                if session.preview.is_some() {
+                if session.context_panel.is_some() || session.preview.is_some() {
                     continue;
                 }
                 composer.insert_str(&text);
@@ -365,6 +381,7 @@ fn draw_tui(
             frame.buffer_mut(),
             super::RenderOptions {
                 no_color,
+                context_panel: session.context_panel,
                 scroll_from_bottom: scroll.bottom_offset(),
                 scroll_mode: mode == InputMode::Scroll,
                 allow_always_granted: session.has_capability(ClientCapability::ApproveAlways),
@@ -372,7 +389,7 @@ fn draw_tui(
                 keyboard_enhanced: super::terminal::keyboard_enhancement_active(),
             },
         );
-        if session.state().active_approval().is_none() {
+        if session.context_panel.is_none() && session.state().active_approval().is_none() {
             if let Some(panel) = &session.preview {
                 super::render::render_compaction_preview(panel, frame.area(), frame.buffer_mut());
                 return;
@@ -418,6 +435,7 @@ fn handle_command(
         }
         UiCommand::Interrupt => interrupt(session),
         UiCommand::Help => notice(session, HELP_TEXT),
+        UiCommand::Context => session.context_panel = Some(0),
         UiCommand::Model(Some(model)) if quiescent => {
             let candidate = RuntimeValue::String(model.clone());
             let accepted = session

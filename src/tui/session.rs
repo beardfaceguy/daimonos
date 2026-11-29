@@ -73,6 +73,7 @@ pub(super) struct PreviewPanel {
 }
 
 pub struct TuiSession {
+    pub(super) context_panel: Option<u16>,
     pub(super) preview: Option<PreviewPanel>,
     active: ActiveSession,
     command_timeout: Duration,
@@ -221,6 +222,7 @@ impl TuiSession {
                             switching: Arc::new(AtomicBool::new(false)),
                             pending_operations: BTreeMap::new(),
                             pending_request_ids: BTreeMap::new(),
+                            context_panel: None,
                             sync_target: None,
                             session_list: None,
                             preview: None,
