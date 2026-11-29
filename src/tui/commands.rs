@@ -54,7 +54,7 @@ Commands:
   /clear             reset the conversation (usage kept)
   /usage             show token usage and cost
   /model [id]        switch model (no id opens the picker)
-  /compact           compact context now
+  /compact           preview a compaction summary; Esc discards it
   /interrupt, /stop  interrupt the in-flight turn
   /quit, /exit       detach the TUI; the daemon session keeps running
   /detach            detach the TUI; the daemon session keeps running

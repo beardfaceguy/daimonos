@@ -97,6 +97,12 @@ pub enum SessionClientOutcome {
         next_cursor: Option<String>,
         incomplete: bool,
     },
+    CompactionPreview {
+        request_id: String,
+        through_seq: u64,
+        evicted_turns: usize,
+        summary: String,
+    },
     Usage {
         request_id: String,
         usage: SessionUsage,
@@ -188,6 +194,7 @@ pub struct SessionClient<T: FrontendTransport> {
     requested_capabilities: Vec<ClientCapability>,
     granted_capabilities: Vec<ClientCapability>,
     attached: bool,
+    compaction_preview: bool,
 }
 
 impl<T: FrontendTransport> SessionClient<T> {
@@ -204,6 +211,7 @@ impl<T: FrontendTransport> SessionClient<T> {
             requested_capabilities,
             granted_capabilities: Vec::new(),
             attached: false,
+            compaction_preview: false,
         }
     }
 
@@ -274,6 +282,7 @@ impl<T: FrontendTransport> SessionClient<T> {
             let message = self.recv_message().await?;
             match message {
                 ServerMessage::AttachOk {
+                    compaction_preview,
                     protocol_version,
                     session_id,
                     granted_capabilities,
@@ -292,6 +301,7 @@ impl<T: FrontendTransport> SessionClient<T> {
                             "AttachOk session does not match requested session".to_string(),
                         ));
                     }
+                    self.compaction_preview = compaction_preview;
                     self.granted_capabilities = granted_capabilities;
                     self.attached = true;
                     if !has_capability(&self.granted_capabilities, ClientCapability::Observe) {
@@ -437,6 +447,17 @@ impl<T: FrontendTransport> SessionClient<T> {
                 next_cursor,
                 incomplete,
             }),
+            ServerMessage::CompactionPreview {
+                request_id,
+                through_seq,
+                evicted_turns,
+                summary,
+            } => Ok(SessionClientOutcome::CompactionPreview {
+                request_id,
+                through_seq,
+                evicted_turns,
+                summary,
+            }),
             ServerMessage::Usage { request_id, usage } => {
                 Ok(SessionClientOutcome::Usage { request_id, usage })
             }
@@ -534,6 +555,37 @@ impl<T: FrontendTransport> SessionClient<T> {
         Ok(request_id)
     }
 
+    pub async fn request_compaction_preview(
+        &mut self,
+        cancel: bool,
+    ) -> Result<String, SessionClientError> {
+        for c in [
+            ClientCapability::Observe,
+            ClientCapability::Configure,
+            ClientCapability::Prompt,
+        ] {
+            self.require(c)?;
+        }
+        if !self.compaction_preview {
+            return Err(SessionClientError::Protocol(
+                "daemon does not offer compaction preview".into(),
+            ));
+        }
+        let id = self.next_request_id("preview");
+        self.transport
+            .send(if cancel {
+                ClientMessage::CancelCompactionPreview {
+                    request_id: id.clone(),
+                }
+            } else {
+                ClientMessage::PreviewCompaction {
+                    request_id: id.clone(),
+                }
+            })
+            .await?;
+        Ok(id)
+    }
+
     pub async fn get_usage(&mut self) -> Result<String, SessionClientError> {
         self.require(ClientCapability::Observe)?;
         let request_id = self.next_request_id("usage");
@@ -612,6 +664,7 @@ impl<T: FrontendTransport> SessionClient<T> {
 
     fn clear_attachment(&mut self) {
         self.attached = false;
+        self.compaction_preview = false;
         self.granted_capabilities.clear();
     }
 }
@@ -684,6 +737,7 @@ mod tests {
             ));
             server
                 .send(&ServerMessage::AttachOk {
+                    compaction_preview: false,
                     protocol_version: PROTOCOL_VERSION,
                     session_id: "session-1".to_string(),
                     granted_capabilities: vec![ClientCapability::Observe, ClientCapability::Prompt],
@@ -724,6 +778,7 @@ mod tests {
             let _ = server.recv().await.unwrap();
             server
                 .send(&ServerMessage::AttachOk {
+                    compaction_preview: false,
                     protocol_version: PROTOCOL_VERSION,
                     session_id: "wrong-session".to_string(),
                     granted_capabilities: vec![ClientCapability::Observe],
@@ -756,6 +811,7 @@ mod tests {
             let _ = server.recv().await.unwrap();
             server
                 .send(&ServerMessage::AttachOk {
+                    compaction_preview: false,
                     protocol_version: PROTOCOL_VERSION,
                     session_id: "session-1".to_string(),
                     granted_capabilities: vec![ClientCapability::Observe],
@@ -803,6 +859,7 @@ mod tests {
             let _ = server.recv().await.unwrap();
             server
                 .send(&ServerMessage::AttachOk {
+                    compaction_preview: false,
                     protocol_version: PROTOCOL_VERSION,
                     session_id: "session-1".to_string(),
                     granted_capabilities: vec![ClientCapability::Observe],
@@ -855,6 +912,7 @@ mod tests {
             let _ = first_server.recv().await.unwrap();
             first_server
                 .send(&ServerMessage::AttachOk {
+                    compaction_preview: false,
                     protocol_version: PROTOCOL_VERSION,
                     session_id: "session-1".to_string(),
                     granted_capabilities: vec![ClientCapability::Observe],
@@ -894,6 +952,7 @@ mod tests {
             ));
             second_server
                 .send(&ServerMessage::AttachOk {
+                    compaction_preview: false,
                     protocol_version: PROTOCOL_VERSION,
                     session_id: "session-1".to_string(),
                     granted_capabilities: vec![ClientCapability::Observe],
@@ -939,6 +998,7 @@ mod tests {
             let _ = first_server.recv().await.unwrap();
             first_server
                 .send(&ServerMessage::AttachOk {
+                    compaction_preview: false,
                     protocol_version: PROTOCOL_VERSION,
                     session_id: "session-1".to_string(),
                     granted_capabilities: vec![ClientCapability::Observe],
@@ -974,6 +1034,7 @@ mod tests {
             ));
             second_server
                 .send(&ServerMessage::AttachOk {
+                    compaction_preview: false,
                     protocol_version: PROTOCOL_VERSION,
                     session_id: "session-2".to_string(),
                     granted_capabilities: vec![ClientCapability::Observe],
@@ -1000,6 +1061,7 @@ mod tests {
             let _ = server.recv().await.unwrap();
             server
                 .send(&ServerMessage::AttachOk {
+                    compaction_preview: false,
                     protocol_version: PROTOCOL_VERSION,
                     session_id: "session-1".to_string(),
                     granted_capabilities: vec![
@@ -1059,6 +1121,7 @@ mod tests {
             let _ = server.recv().await.unwrap();
             server
                 .send(&ServerMessage::AttachOk {
+                    compaction_preview: false,
                     protocol_version: PROTOCOL_VERSION,
                     session_id: "session-1".to_string(),
                     granted_capabilities: vec![ClientCapability::Prompt],
@@ -1096,6 +1159,7 @@ mod tests {
             let _ = server.recv().await.unwrap();
             server
                 .send(&ServerMessage::AttachOk {
+                    compaction_preview: false,
                     protocol_version: PROTOCOL_VERSION,
                     session_id: "session-1".to_string(),
                     granted_capabilities: vec![ClientCapability::Observe, ClientCapability::Prompt],
@@ -1135,6 +1199,7 @@ mod tests {
             let _ = server.recv().await.unwrap();
             server
                 .send(&ServerMessage::AttachOk {
+                    compaction_preview: false,
                     protocol_version: PROTOCOL_VERSION,
                     session_id: "session-1".to_string(),
                     granted_capabilities: vec![ClientCapability::Observe],
@@ -1184,6 +1249,7 @@ mod tests {
             let _ = server.recv().await.unwrap();
             server
                 .send(&ServerMessage::AttachOk {
+                    compaction_preview: false,
                     protocol_version: PROTOCOL_VERSION,
                     session_id: "session-1".to_string(),
                     granted_capabilities: vec![ClientCapability::Observe],
@@ -1259,6 +1325,7 @@ mod tests {
             let _ = server.recv().await.unwrap();
             server
                 .send(&ServerMessage::AttachOk {
+                    compaction_preview: false,
                     protocol_version: PROTOCOL_VERSION,
                     session_id: "session-1".to_string(),
                     granted_capabilities: vec![ClientCapability::Observe],
@@ -1333,6 +1400,7 @@ mod tests {
             let _ = server.recv().await.unwrap();
             server
                 .send(&ServerMessage::AttachOk {
+                    compaction_preview: false,
                     protocol_version: PROTOCOL_VERSION,
                     session_id: "session-1".to_string(),
                     granted_capabilities: vec![ClientCapability::Observe],
@@ -1383,6 +1451,7 @@ mod tests {
             ));
             server
                 .send(&ServerMessage::AttachOk {
+                    compaction_preview: false,
                     protocol_version: PROTOCOL_VERSION,
                     session_id: "current".to_string(),
                     granted_capabilities: vec![ClientCapability::Observe],
