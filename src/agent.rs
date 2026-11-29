@@ -2568,6 +2568,17 @@ pub struct TurnResult {
     pub evidence: crate::evidence::EvidenceLedger,
 }
 
+/// A candidate replacement, never installed by drafting (proposed ADR-040).
+struct CompactionDraft {
+    cut: usize,
+    evicted_turns: usize,
+    tokens_before: u64,
+    model: String,
+    attempts: u64,
+    summary: Option<String>,
+    span: crate::observability::CompactionSpan,
+}
+
 /// A stateful, re-promptable agent conversation wrapping the one-shot [`run`]
 /// loop: holds the provider, the tool `Session`, the loop config (incl. the
 /// safety hook), and the running message history + accumulated usage. Shared
@@ -3022,6 +3033,13 @@ impl AgentSession {
     /// structural drop with a marker on repeated failure). Returns `None`
     /// when compaction is off or nothing is evictable.
     async fn compact(&mut self, trigger: &str) -> Option<CompactionEvent> {
+        let draft = self.draft_compaction(trigger).await?;
+        // Only this legacy automatic path can fall back to structural truncation.
+        Some(self.apply_automatic_compaction(draft))
+    }
+
+    /// The provider call can consume usage. It must not change canonical history.
+    async fn draft_compaction(&mut self, trigger: &str) -> Option<CompactionDraft> {
         let policy = self.config.compaction.as_ref()?;
         let cut = compaction::choose_cut(&self.messages, policy.target_tokens())?;
         let summary_model = policy
@@ -3150,6 +3168,28 @@ impl AgentSession {
         .instrument(compaction_span.span().clone())
         .await;
 
+        Some(CompactionDraft {
+            cut,
+            evicted_turns,
+            tokens_before: est_tokens_before,
+            model: summary_model,
+            attempts: summary_attempts,
+            summary: summary_text,
+            span: compaction_span,
+        })
+    }
+
+    /// Used immediately under the same exclusive session borrow, never for a saved client draft.
+    fn apply_automatic_compaction(&mut self, draft: CompactionDraft) -> CompactionEvent {
+        let CompactionDraft {
+            cut,
+            evicted_turns,
+            tokens_before: est_tokens_before,
+            model: summary_model,
+            attempts: summary_attempts,
+            summary: summary_text,
+            span: compaction_span,
+        } = draft;
         let fallback_drop = summary_text.is_none();
         let replacement = match &summary_text {
             Some(text) => compaction::summary_message(text),
@@ -3187,7 +3227,7 @@ impl AgentSession {
         if let Some(hook) = &self.config.on_compaction {
             hook(&event);
         }
-        Some(event)
+        event
     }
 
     /// Full conversation history so far.
@@ -7807,6 +7847,32 @@ mod tests {
     /// cut-sizing sees real weight per turn.
     fn big_text(tag: &str) -> String {
         format!("{tag} {}", "x".repeat(4000))
+    }
+
+    #[tokio::test]
+    async fn drafting_summary_leaves_canonical_history_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = AgentSession::new(
+            Box::new(RecordingProvider::new(vec![end_turn_with_usage(
+                "draft text",
+                12,
+            )])),
+            session_in(dir.path()),
+            compaction_config(test_policy()),
+        );
+        session.set_history(vec![
+            Message::user(big_text("evict")),
+            Message::assistant("a1"),
+            Message::user(big_text("keep")),
+            Message::assistant("a2"),
+        ]);
+        let before = serde_json::to_vec(session.history()).unwrap();
+        let draft = session.draft_compaction("manual").await.unwrap();
+        assert_eq!(draft.summary.as_deref(), Some("draft text"));
+        assert_eq!(draft.cut, 2);
+        drop(draft); // Cancel before apply.
+        assert_eq!(serde_json::to_vec(session.history()).unwrap(), before);
+        assert_eq!(session.total_usage().input, 12);
     }
 
     #[tokio::test]
