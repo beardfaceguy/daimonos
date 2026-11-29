@@ -311,6 +311,12 @@ pub fn transcript_for_summary(messages: &[Message]) -> String {
     out
 }
 
+/// Persisted summaries use user-role marker text, not a distinct provider role.
+pub(crate) fn is_summary_text(text: &str) -> bool {
+    text.starts_with("[Summary of earlier conversation:")
+        || text.starts_with("[Earlier conversation truncated")
+}
+
 /// The synthetic message that replaces the evicted turns. `User` role
 /// because the first post-system message must be `user` (Anthropic), and
 /// consecutive user messages are accepted by both dialects.

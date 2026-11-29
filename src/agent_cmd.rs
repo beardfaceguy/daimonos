@@ -302,6 +302,7 @@ pub async fn run_agent_with(
             usage: Default::default(),
             stop_reason: crate::providers::StopReason::Aborted,
             error_message: Some("dry-run".to_string()),
+            last_request: None,
             last_call_usage: Default::default(),
             context_overflow: false,
             evidence: Default::default(),
@@ -402,6 +403,7 @@ pub async fn run_agent_with(
                     usage: Default::default(),
                     stop_reason: crate::providers::StopReason::Error,
                     error_message: Some(message.clone()),
+                    last_request: None,
                     last_call_usage: Default::default(),
                     context_overflow: false,
                     evidence: Default::default(),
@@ -489,6 +491,7 @@ pub async fn run_agent_with(
                 usage: Default::default(),
                 stop_reason: crate::providers::StopReason::Aborted,
                 error_message: Some("model_unsupported".to_string()),
+                last_request: None,
                 last_call_usage: Default::default(),
                 context_overflow: false,
                 evidence: Default::default(),
@@ -1554,6 +1557,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut response = end_turn_with_text("all good");
         response.usage = Usage {
+            prompt_reported: true,
             input: 11,
             output: 7,
             reasoning_output: Some(3),
@@ -1667,6 +1671,7 @@ mod tests {
         let store = Arc::new(AnalyticsStore::new(&db_path, 90).unwrap());
         let mut response = end_turn_with_text("done");
         response.usage = Usage {
+            prompt_reported: true,
             input: 101,
             output: 23,
             reasoning_output: Some(4),

@@ -626,6 +626,9 @@ pub enum ContextBudgetError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextUsage {
+    /// Last request or pre-request preview. Older daemons omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_request: Option<Box<crate::context_metrics::ContextBreakdown>>,
     pub prompt_tokens: u64,
     /// True when prompt_tokens came from the previous model's last observed
     /// occupancy and is being projected onto a newly selected model window.
@@ -661,6 +664,7 @@ impl ContextUsage {
             basis_points.min(10_000) as u16
         });
         Self {
+            last_request: None,
             prompt_tokens,
             estimated: false,
             model_context_window,
@@ -670,6 +674,18 @@ impl ContextUsage {
             compaction_high_water_tokens,
             budget_error,
         }
+    }
+
+    /// Partition the unused window for the displayed prompt. The buffer is the
+    /// still-unused part above high water, not a second output reservation.
+    pub fn remaining_for_prompt(&self, prompt: u64) -> Option<(u64, u64)> {
+        let window = self.model_context_window?;
+        let input = window.saturating_sub(self.output_reservation);
+        let unused = input.saturating_sub(prompt);
+        let buffer = self
+            .compaction_high_water_tokens
+            .map_or(0, |high| unused.min(input.saturating_sub(high)));
+        Some((unused - buffer, buffer))
     }
 
     pub fn mark_estimated(mut self) -> Self {
@@ -1192,6 +1208,20 @@ mod tests {
         assert!(!has_capability(&granted, ClientCapability::Stop));
         assert!(!has_capability(&granted, ClientCapability::ApproveOnce));
         assert!(!has_capability(&granted, ClientCapability::ApproveAlways));
+    }
+
+    #[test]
+    fn remaining_space_and_compaction_buffer_do_not_overlap() {
+        let u = ContextUsage::new(0, Some(100), 20, Some(70));
+        for (prompt, free, buffer) in [(0, 70, 10), (30, 40, 10), (72, 0, 8), (80, 0, 0)] {
+            assert_eq!(u.remaining_for_prompt(prompt), Some((free, buffer)));
+            assert_eq!(prompt + free + buffer + u.output_reservation, 100);
+        }
+        assert_eq!(u.remaining_for_prompt(120), Some((0, 0)));
+        assert_eq!(
+            ContextUsage::new(0, None, 0, None).remaining_for_prompt(0),
+            None
+        );
     }
 
     #[test]

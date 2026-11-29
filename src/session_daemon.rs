@@ -3592,6 +3592,10 @@ mod tests {
         assert!(persisted.client_user_message_ids.is_empty());
         assert!(persisted.assistant_outcomes.is_empty());
         let snapshot = core.initial_snapshot("session-1".to_string(), 32).await;
+        let usage = snapshot.context_usage.as_ref().unwrap();
+        let preview = usage.last_request.as_ref().unwrap();
+        assert!(usage.estimated && !preview.measured);
+        assert_eq!(usage.prompt_tokens, preview.total());
         assert!(snapshot.timeline.is_empty());
         assert!(snapshot.active_tools.is_empty());
         assert!(matches!(
@@ -4309,6 +4313,15 @@ mod tests {
 
     #[tokio::test]
     async fn set_config_applies_model_and_projects_runtime_options() {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            exercise_runtime_option_changes(),
+        )
+        .await
+        .expect("daemon did not finish model and thinking changes");
+    }
+
+    async fn exercise_runtime_option_changes() {
         let daemon = Arc::new(SessionDaemon::new(1, 1, 8, 32));
         let core = test_core();
         core.set_runtime_options(vec![
@@ -4393,9 +4406,15 @@ mod tests {
                     event: SessionEvent::ContextUsageChanged { usage },
                     ..
                 }) => {
-                    saw_context = usage.prompt_tokens == 50
-                        && usage.model_context_window == Some(200)
-                        && usage.estimated;
+                    // A wrong payload is a failure, not a reason to wait for another event.
+                    assert_eq!(
+                        usage.prompt_tokens, 50,
+                        "keep the previous occupancy estimate"
+                    );
+                    assert_eq!(usage.model_context_window, Some(200));
+                    assert!(usage.estimated);
+                    assert!(!usage.last_request.expect("new model preview").measured);
+                    saw_context = true;
                 }
                 Some(ServerMessage::Event {
                     event: SessionEvent::RuntimeOptionsChanged { options },

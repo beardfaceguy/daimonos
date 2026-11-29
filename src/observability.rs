@@ -1393,6 +1393,7 @@ mod tests {
                     error_message: None,
                     context_overflow: false,
                     usage: Usage {
+                        prompt_reported: true,
                         input: 100,
                         output: 20,
                         reasoning_output: None,
@@ -1865,6 +1866,7 @@ mod tests {
                         error_message: None,
                         context_overflow: false,
                         usage: Usage {
+                            prompt_reported: true,
                             input: 10,
                             output: 5,
                             reasoning_output: None,
@@ -2053,6 +2055,7 @@ mod tests {
             error_message: None,
             context_overflow: false,
             usage: Usage {
+                prompt_reported: true,
                 input: 100,
                 output: 20,
                 reasoning_output: None,

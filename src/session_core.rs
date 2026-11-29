@@ -570,6 +570,15 @@ impl SessionCompaction {
         }
     }
 
+    fn display_window(&self, known: Option<u64>) -> Option<u64> {
+        known.or_else(|| {
+            self.policy
+                .as_ref()
+                .filter(|_| !self.follows_model_window)
+                .map(|policy| policy.context_window)
+        })
+    }
+
     pub fn policy_for(
         &self,
         model: &str,
@@ -1085,6 +1094,7 @@ impl SessionCore {
         let mut client_ids = self.client_user_message_ids.lock().await;
         let history_changed = !session.history().is_empty() || !client_ids.is_empty();
         session.clear();
+        let preview = session.estimated_context();
         client_ids.clear();
         let model = session.model().to_string();
         drop(client_ids);
@@ -1099,11 +1109,17 @@ impl SessionCore {
             changed
         };
         let changed = history_changed || outcomes_changed;
-        let context_window = self.context_windows.lock().await.get(&model).copied();
+        let context_window = self
+            .compaction
+            .display_window(self.context_windows.lock().await.get(&model).copied());
 
         self.persist_current().await;
         let _ = self.events.emit(SessionEvent::ConversationCleared);
-        self.publish_context_usage(self.context_usage(0, context_window));
+        let mut usage = self
+            .context_usage(preview.total(), context_window)
+            .mark_estimated();
+        usage.last_request = Some(Box::new(preview));
+        self.publish_context_usage(usage);
         Ok(changed)
     }
 
@@ -1134,7 +1150,9 @@ impl SessionCore {
         tool_lifecycle: Arc<CanonicalToolLifecycle>,
     ) -> Self {
         let current_thinking = session.thinking().clone();
-        Self {
+        let preview = session.estimated_context();
+        let window = compaction.display_window(context_windows.get(&current_model).copied());
+        let core = Self {
             lifecycle: tokio::sync::Mutex::new(()),
             mutation_active: AtomicBool::new(false),
             session: tokio::sync::Mutex::new(session),
@@ -1160,7 +1178,14 @@ impl SessionCore {
                 crate::session_protocol::DurabilityStatus::Saved,
             ))),
             persistence,
-        }
+        };
+        let mut usage = core.context_usage(preview.total(), window).mark_estimated();
+        usage.last_request = Some(Box::new(preview));
+        *core
+            .current_context_usage
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(usage);
+        core
     }
 
     pub fn set_runtime_options(&self, options: Vec<RuntimeOption>) {
@@ -1228,29 +1253,27 @@ impl SessionCore {
                     .prepare_model(&mut session, model)
                     .await
                     .map_err(RuntimeConfigError::ApplyFailed)?;
-                let history = session.history().to_vec();
+                let preview = session.estimated_context();
                 *self
                     .current_model
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = model.clone();
                 drop(session);
                 self.persist_current().await;
-                // Changing models does not change the conversation bytes. Keep
-                // the last provider-observed occupancy as the best available
-                // count, but recompute reservation/utilization against the new
-                // model window. The next provider response replaces this with
-                // that model's exact token count.
-                let used_tokens = self
+                // Preserve the meter's last known occupancy (including the reply).
+                // The separate panel previews the new model's actual request inputs.
+                let occupancy = self
                     .current_context_usage
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .unwrap_or_else(|p| p.into_inner())
                     .as_ref()
-                    .map(|usage| usage.prompt_tokens)
-                    .unwrap_or_else(|| crate::compaction::estimate_tokens(&history));
-                self.publish_context_usage(
-                    self.context_usage(used_tokens, context_window)
-                        .mark_estimated(),
-                );
+                    .filter(|u| u.prompt_tokens != 0)
+                    .map_or(preview.total(), |u| u.prompt_tokens);
+                let mut usage = self
+                    .context_usage(occupancy, context_window)
+                    .mark_estimated();
+                usage.last_request = Some(Box::new(preview));
+                self.publish_context_usage(usage);
             }
             ("thinking", RuntimeValue::String(level)) => {
                 let thinking =
@@ -1316,16 +1339,7 @@ impl SessionCore {
         session.set_model(model);
         session.set_compaction(policy);
         session.set_thinking(self.current_thinking());
-        Ok(context_window.or_else(|| {
-            (!self.compaction.follows_model_window)
-                .then(|| {
-                    self.compaction
-                        .policy
-                        .as_ref()
-                        .map(|policy| policy.context_window)
-                })
-                .flatten()
-        }))
+        Ok(self.compaction.display_window(context_window))
     }
 
     pub fn context_usage(&self, used_tokens: u64, context_window: Option<u64>) -> ContextUsage {
@@ -1348,6 +1362,23 @@ impl SessionCore {
             })
             .unwrap_or((0, None));
         ContextUsage::new(used_tokens, context_window, reservation, high_water)
+    }
+
+    pub(crate) fn publish_turn_context(
+        &self,
+        turn: &crate::agent::TurnResult,
+        window: Option<u64>,
+    ) {
+        // A refused pre-request turn has no new observation. Keep the last snapshot.
+        if let Some(request) = &turn.last_request {
+            let used = turn
+                .last_call_usage
+                .prompt_tokens()
+                .saturating_add(turn.last_call_usage.output);
+            let mut usage = self.context_usage(used, window);
+            usage.last_request = Some(request.clone());
+            self.publish_context_usage(usage);
+        }
     }
 
     pub(crate) fn publish_context_usage(&self, usage: ContextUsage) {
@@ -2014,11 +2045,7 @@ impl SessionCore {
         drop(agent_session);
 
         if let Some(turn) = turn.as_ref() {
-            let used_tokens = turn
-                .last_call_usage
-                .prompt_tokens()
-                .saturating_add(turn.last_call_usage.output);
-            self.publish_context_usage(self.context_usage(used_tokens, context_window));
+            self.publish_turn_context(turn, context_window);
             let outcome = outcome_mapper(turn);
             self.assistant_outcomes
                 .lock()
@@ -4337,7 +4364,7 @@ mod tests {
             ),
             (
                 "ContextUsageChanged",
-                "emit(CoreSessionEvent::ContextUsageChanged",
+                "emit(SessionEvent::ContextUsageChanged",
             ),
             ("TurnStatusChanged", "emit(SessionEvent::TurnStatusChanged"),
             (

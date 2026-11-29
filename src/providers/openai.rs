@@ -579,6 +579,7 @@ fn parse_usage(usage: &Value, model: &str) -> Usage {
     let cache_read_usd = cache_read as f64 / 1_000_000.0 * cache_rate;
     let output_usd = output as f64 / 1_000_000.0 * output_rate;
     Usage {
+        prompt_reported: usage["input_tokens"].is_u64(),
         input,
         output,
         reasoning_output,

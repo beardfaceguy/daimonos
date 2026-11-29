@@ -66,6 +66,7 @@ pub struct TuiSessionList {
 }
 
 pub struct TuiSession {
+    pub(super) context_panel: Option<u16>,
     active: ActiveSession,
     command_timeout: Duration,
     controller_factory: Option<ControllerFactory>,
@@ -213,6 +214,7 @@ impl TuiSession {
                             switching: Arc::new(AtomicBool::new(false)),
                             pending_operations: BTreeMap::new(),
                             pending_request_ids: BTreeMap::new(),
+                            context_panel: None,
                             sync_target: None,
                             session_list: None,
                         });

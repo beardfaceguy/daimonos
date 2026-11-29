@@ -1668,7 +1668,7 @@ fn build_agent_config(
     tool_lifecycle: Arc<CanonicalToolLifecycle>,
     token_log: Option<PathBuf>,
     compaction: Option<crate::compaction::CompactionPolicy>,
-    system_prompt: String,
+    system_prompt: (String, crate::context_metrics::SystemSections),
     cancelled_turn_message: String,
     terminal_output: bool,
     descriptions: &crate::tool_descriptions::ToolDescriptions,
@@ -1686,7 +1686,8 @@ fn build_agent_config(
     let tools = agent_tools(workspace, descriptions, &bridge, confined, policy);
     let diff_stash: DiffStash = Arc::new(StdMutex::new(HashMap::new()));
     AgentConfig {
-        system: Some(system_prompt),
+        system: Some(system_prompt.0),
+        system_sections: system_prompt.1,
         tools,
         opts: CompleteOpts {
             model,
@@ -2338,16 +2339,7 @@ async fn run_retry_turn(
 
     let (stop_reason, should_persist) = match outcome {
         Some(Ok(turn)) => {
-            let used_tokens = turn
-                .last_call_usage
-                .prompt_tokens()
-                .saturating_add(turn.last_call_usage.output);
-            let _ = handle
-                .core
-                .events
-                .emit(CoreSessionEvent::ContextUsageChanged {
-                    usage: handle.core.context_usage(used_tokens, context_window),
-                });
+            handle.core.publish_turn_context(&turn, context_window);
             emit_assistant_done(&handle.core.events, session_id, &turn);
             let retry_outcome = canonical_assistant_outcome(&turn);
             let mut outcomes = handle
@@ -2573,7 +2565,7 @@ async fn build_session_handle(
         Arc::clone(&tool_lifecycle),
         token_log,
         state.compaction.policy.clone(),
-        crate::prompts::agent_system_for_workspace(cfg, Some(&session_workspace)).await,
+        crate::prompts::assembled_agent_prompt(cfg, Some(&session_workspace)).await,
         crate::prompts::cancelled_turn(cfg).await,
         state.supports_terminal_output.load(Ordering::Acquire),
         &cfg.prompts.resolved_tool_descriptions,
@@ -9155,6 +9147,7 @@ mod tests {
         let turn = |stop_reason| TurnResult {
             text: String::new(),
             usage: Usage::default(),
+            last_request: None,
             last_call_usage: Usage::default(),
             stop_reason,
             error_message: None,

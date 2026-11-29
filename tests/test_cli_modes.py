@@ -302,6 +302,60 @@ def test_concurrent_interactive_ttys_share_bootstrapped_daemon_and_detach(
     assert not instance_path.exists()
 
 
+def test_interactive_context_panel_reads_last_request_without_calling_provider(daimonos_binary, tmp_path):
+    import re
+    import termios
+    from test_agent_oneshot_sessions import FakeProvider, Harness, text_reply
+    from test_agent_env_precedence import stop_session_daemons
+
+    provider = FakeProvider([text_reply("panel-check-complete", {"prompt_tokens": 321, "completion_tokens": 7})])
+    harness = Harness(daimonos_binary, tmp_path, provider.port)
+    sock = tmp_path / "panel.sock"
+    harness.config.write_text(f'[session]\nsocket_path="{sock}"\n[analytics]\nenabled=false\n')
+    master, slave = pty.openpty()
+    termios.tcsetwinsize(slave, (32, 100))
+    proc = subprocess.Popen(harness.command("--interactive", "--no-color"), env=harness.environment(),
+                            stdin=slave, stdout=slave, stderr=subprocess.PIPE)
+    os.close(slave)
+
+    def wait_for(text):
+        data = b""
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            assert proc.poll() is None, proc.stderr.read()
+            if not select.select([master], [], [], 0.1)[0]:
+                continue
+            chunk = os.read(master, 65536)
+            if b"\x1b[6n" in chunk:
+                os.write(master, b"\x1b[1;1R")
+            data += chunk
+            # Ratatui can move the cursor over spaces rather than write them.
+            visible = re.sub(rb"\x1b\[[?0-9;:]*[a-zA-Z]", b"", data).replace(b" ", b"")
+            if text.replace(b" ", b"") in visible:
+                return
+        raise AssertionError(f"TUI did not display {text!r}: {data[-1000:]!r}")
+
+    try:
+        wait_for(b"session")
+        os.write(master, b"/context\r")
+        wait_for(b"Prompt preview")
+        assert not provider.requests
+        os.write(master, b"qhello\r")
+        wait_for(b"panel-check-complete")
+        os.write(master, b"/context\r")
+        wait_for(b"321 prompt tokens (provider)")
+        os.write(master, b"q/quit\r")
+        assert proc.wait(timeout=5) == 0
+        assert len(provider.requests) == 1
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        os.close(master)
+        stop_session_daemons(sock)
+        provider.close()
+
+
 def test_interactive_bootstrap_failure_is_actionable(daimonos_binary, tmp_path):
     socket_path = tmp_path / "failed-bootstrap.sock"
     config_path = tmp_path / "failed-bootstrap.toml"

@@ -822,6 +822,7 @@ fn parse_usage(usage: &Value) -> Usage {
     let cache_read = details["cached_tokens"].as_u64().unwrap_or(0);
     let cache_write = details["cache_write_tokens"].as_u64().unwrap_or(0);
     Usage {
+        prompt_reported: usage["prompt_tokens"].is_u64(),
         input: prompt
             .saturating_sub(cache_read)
             .saturating_sub(cache_write),
@@ -1650,6 +1651,18 @@ mod tests {
             resp.usage.prompt_tokens(),
             194,
             "invariant: prompt_tokens() == wire prompt_tokens"
+        );
+    }
+
+    #[test]
+    fn missing_prompt_count_is_distinct_from_reported_zero() {
+        assert_eq!(
+            parse_usage(&json!({"completion_tokens":3})).reported_prompt_tokens(),
+            None
+        );
+        assert_eq!(
+            parse_usage(&json!({"prompt_tokens":0})).reported_prompt_tokens(),
+            Some(0)
         );
     }
 

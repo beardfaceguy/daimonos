@@ -31,6 +31,8 @@ pub enum UiCommand {
     Clear,
     /// Show cumulative token usage / cost for the session.
     Usage,
+    /// Inspect the last request without changing session history.
+    Context,
     /// Switch model. `None` opens the picker; `Some(id)` selects directly.
     Model(Option<String>),
     /// Force a context compaction pass now.
@@ -53,6 +55,7 @@ Commands:
   /help, /?          show this help
   /clear             reset the conversation (usage kept)
   /usage             show token usage and cost
+  /context           inspect the last request and its context budget
   /model [id]        switch model (no id opens the picker)
   /compact           compact context now
   /interrupt, /stop  interrupt the in-flight turn
@@ -83,6 +86,7 @@ pub fn parse_command(line: &str) -> UiCommand {
         "/help" | "/?" | "/h" => UiCommand::Help,
         "/clear" => UiCommand::Clear,
         "/usage" => UiCommand::Usage,
+        "/context" => UiCommand::Context,
         "/model" => UiCommand::Model(rest.map(str::to_string)),
         "/compact" => UiCommand::Compact,
         "/interrupt" | "/stop" | "/cancel" => UiCommand::Interrupt,
@@ -147,6 +151,7 @@ mod tests {
         assert_eq!(parse_command("/Clear"), UiCommand::Clear);
         assert_eq!(parse_command("/usage"), UiCommand::Usage);
         assert_eq!(parse_command("/compact"), UiCommand::Compact);
+        assert_eq!(parse_command("/context"), UiCommand::Context);
     }
 
     #[test]

@@ -83,6 +83,8 @@ pub struct ToolSchema {
 /// sub-counts out of `input`.
 #[derive(Debug, Clone, Default)]
 pub struct Usage {
+    /// Preserve the distinction between a provider-reported zero and absent input usage.
+    pub prompt_reported: bool,
     pub input: u64,
     pub output: u64,
     /// Reasoning-token detail already included in `output`; informational only
@@ -98,6 +100,11 @@ pub struct Usage {
 }
 
 impl Usage {
+    pub fn reported_prompt_tokens(&self) -> Option<u64> {
+        let n = self.prompt_tokens();
+        (self.prompt_reported || n != 0).then_some(n)
+    }
+
     /// Total tokens the prompt occupied in the model's context window — the
     /// number the compaction trigger (ADR-002) compares against the budget.
     /// Cached tokens still occupy the window, so they count. Thanks to the
@@ -1635,6 +1642,7 @@ mod tests {
         // Canonical semantics: input is non-cached; cached tokens still
         // occupy the window, so prompt_tokens() counts all three.
         let u = Usage {
+            prompt_reported: true,
             input: 100,
             output: 9,
             reasoning_output: Some(4),

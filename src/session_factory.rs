@@ -224,10 +224,11 @@ impl SessionFactory for AgentSessionFactory {
                     .filter(|t| tool_policy.allows(&t.name)),
             );
         }
+        let (system, system_sections) =
+            crate::prompts::assembled_agent_prompt(&self.config, Some(&workspace)).await;
         let agent_config = AgentConfig {
-            system: Some(
-                crate::prompts::agent_system_for_workspace(&self.config, Some(&workspace)).await,
-            ),
+            system: Some(system),
+            system_sections,
             cancelled_turn_message: Some(crate::prompts::cancelled_turn(&self.config).await),
             tools,
             opts: CompleteOpts {
