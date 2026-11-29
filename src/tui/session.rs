@@ -1030,13 +1030,21 @@ mod tests {
     }
 
     async fn accept_attach(server: &impl ClientTransport, session_id: &str) {
+        accept_attach_with_preview(server, session_id, true).await;
+    }
+
+    async fn accept_attach_with_preview(
+        server: &impl ClientTransport,
+        session_id: &str,
+        enabled: bool,
+    ) {
         let Some(ClientMessage::Attach { client, .. }) = server.recv().await.unwrap() else {
             panic!("expected attach");
         };
         assert_eq!(client.kind, ClientKind::Terminal);
         server
             .send(&ServerMessage::AttachOk {
-                compaction_preview: true,
+                compaction_preview: enabled,
                 protocol_version: PROTOCOL_VERSION,
                 session_id: session_id.to_string(),
                 granted_capabilities: interactive_capabilities(),
@@ -2412,6 +2420,22 @@ mod tests {
         .expect("overflow failure should reach the TUI");
         assert!(message.contains("event queue overflowed"));
         session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn older_daemon_rejects_compaction_preview_without_losing_session() {
+        tokio::time::timeout(Duration::from_secs(3),async {
+            let (server,controller)=controller();
+            let attach=tokio::spawn(async move{TuiSession::attach(controller,Duration::from_secs(1)).await});
+            accept_attach_with_preview(&server,"old",false).await;
+            let mut session=attach.await.unwrap().unwrap();
+            session.try_send(SessionControllerCommand::PreviewCompaction).unwrap();
+            while session.preview.is_some(){assert!(matches!(session.next_update().await,TuiSessionUpdate::Updated));}
+            assert!(session.state().transcript().iter().any(|r|r.text.contains("does not offer compaction preview")));
+            session.try_send(SessionControllerCommand::Prompt{text:"ordinary turn".into()}).unwrap();
+            assert!(matches!(server.recv().await.unwrap(),Some(ClientMessage::Prompt{text,..}) if text=="ordinary turn"));
+            session.shutdown().await;
+        }).await.expect("older daemon rejected the session instead of the command");
     }
 
     #[tokio::test]

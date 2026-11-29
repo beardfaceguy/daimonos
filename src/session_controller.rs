@@ -677,6 +677,23 @@ async fn handle_command<T: FrontendTransport>(
                 message: reason,
             },
         ),
+        Err(
+            error @ (SessionClientError::PreviewUnsupported
+            | SessionClientError::MissingCapability(_)),
+        ) if matches!(
+            operation,
+            "preview_compaction" | "cancel_compaction_preview"
+        ) =>
+        {
+            emit(
+                events,
+                epoch,
+                SessionControllerEvent::CommandRejected {
+                    operation,
+                    message: error.to_string(),
+                },
+            )
+        }
         Err(error) => emit_failure(events, epoch, operation, &error),
     }
 }

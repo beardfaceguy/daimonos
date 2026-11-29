@@ -31,6 +31,7 @@ pub enum SessionClientError {
         message: String,
     },
     Protocol(String),
+    PreviewUnsupported,
     MissingCapability(ClientCapability),
 }
 
@@ -61,6 +62,7 @@ impl fmt::Display for SessionClientError {
             }
             Self::Server { code, message, .. } => write!(formatter, "{code}: {message}"),
             Self::Protocol(message) => formatter.write_str(message),
+            Self::PreviewUnsupported => formatter.write_str("daemon does not offer compaction preview"),
             Self::MissingCapability(capability) => {
                 write!(formatter, "capability not granted: {capability:?}")
             }
@@ -567,9 +569,7 @@ impl<T: FrontendTransport> SessionClient<T> {
             self.require(c)?;
         }
         if !self.compaction_preview {
-            return Err(SessionClientError::Protocol(
-                "daemon does not offer compaction preview".into(),
-            ));
+            return Err(SessionClientError::PreviewUnsupported);
         }
         let id = self.next_request_id("preview");
         self.transport
