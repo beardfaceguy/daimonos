@@ -2,6 +2,8 @@
 //! SQL stays private to this module so a future tamper-evident mutation ledger
 //! can cover one stable transactional boundary (Vikunja #1410, #1411).
 
+pub(crate) mod compaction;
+
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -645,7 +647,7 @@ impl SessionStore {
 
     fn write_record(
         &self,
-        mut record: PersistedSession,
+        record: PersistedSession,
         max_preview_bytes: usize,
         requested_generation: Option<u64>,
         writer: Option<&SessionWriter>,
@@ -654,14 +656,7 @@ impl SessionStore {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(std::io::Error::other)?;
-        let active_epoch = transaction
-            .query_row(
-                "SELECT writer_epoch FROM session_writers WHERE session_id = ?1",
-                [&record.session_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(std::io::Error::other)?;
+        let active_epoch = writer_epoch(&transaction, &record.session_id)?;
         let epoch_matches = match writer {
             Some(writer) => {
                 debug_assert_eq!(writer.session_id, record.session_id);
@@ -689,51 +684,9 @@ impl SessionStore {
                 stored_generation: stored_generation.unwrap_or_default(),
             });
         }
-        record.generation = generation;
-        let payload = serde_json::to_vec(&record).map_err(std::io::Error::other)?;
-        let updated_at = std::time::SystemTime::now();
-        let updated_at_unix_ns = system_time_unix_ns(updated_at);
-        let preview = first_user_preview(&record.messages, max_preview_bytes);
-        transaction
-            .execute(
-                "INSERT INTO sessions (
-                    session_id, record_version, generation, payload, model, cwd,
-                    message_count, preview, updated_at_unix_ns
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(session_id) DO UPDATE SET
-                    record_version = excluded.record_version,
-                    generation = excluded.generation,
-                    payload = excluded.payload,
-                    model = excluded.model,
-                    cwd = excluded.cwd,
-                    message_count = excluded.message_count,
-                    preview = excluded.preview,
-                    updated_at_unix_ns = excluded.updated_at_unix_ns",
-                params![
-                    record.session_id,
-                    record.version,
-                    record.generation,
-                    payload,
-                    record.model,
-                    record.cwd.as_ref().map(|path| path.to_string_lossy()),
-                    record.messages.len() as u64,
-                    preview,
-                    updated_at_unix_ns,
-                ],
-            )
-            .map_err(std::io::Error::other)?;
+        let write = upsert_record(&transaction, record, generation, max_preview_bytes)?;
         transaction.commit().map_err(std::io::Error::other)?;
-        Ok(SessionWriteOutcome::Saved(PersistedWrite {
-            summary: SessionSummary {
-                id: record.session_id,
-                model: record.model,
-                message_count: record.messages.len(),
-                cwd: record.cwd,
-                updated_at: Some(updated_at),
-                first_user_line: preview,
-            },
-            updated_at_unix_ns,
-        }))
+        Ok(SessionWriteOutcome::Saved(write))
     }
 
     pub fn load_result(&self, id: &str) -> Result<PersistedSession, SessionStoreError> {
@@ -1076,6 +1029,73 @@ fn summary_from_row(
         cwd: record.cwd,
         updated_at,
         first_user_line: preview,
+    })
+}
+
+fn writer_epoch(tx: &rusqlite::Transaction<'_>, id: &str) -> std::io::Result<Option<String>> {
+    tx.query_row(
+        "SELECT writer_epoch FROM session_writers WHERE session_id=?1",
+        [id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(std::io::Error::other)
+}
+
+fn upsert_record(
+    transaction: &rusqlite::Transaction<'_>,
+    mut record: PersistedSession,
+    generation: u64,
+    max_preview_bytes: usize,
+) -> std::io::Result<PersistedWrite> {
+    record.generation = generation;
+    let payload = serde_json::to_vec(&record).map_err(std::io::Error::other)?;
+    let updated_at = std::time::SystemTime::now();
+    let updated_at_unix_ns = system_time_unix_ns(updated_at);
+    let preview = first_user_preview(&record.messages, max_preview_bytes);
+    let written = transaction
+        .execute(
+            "INSERT INTO sessions (
+                    session_id, record_version, generation, payload, model, cwd,
+                    message_count, preview, updated_at_unix_ns
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                    record_version = excluded.record_version,
+                    generation = excluded.generation,
+                    payload = excluded.payload,
+                    model = excluded.model,
+                    cwd = excluded.cwd,
+                    message_count = excluded.message_count,
+                    preview = excluded.preview,
+                    updated_at_unix_ns = excluded.updated_at_unix_ns",
+            params![
+                record.session_id,
+                record.version,
+                record.generation,
+                payload,
+                record.model,
+                record.cwd.as_ref().map(|path| path.to_string_lossy()),
+                record.messages.len() as u64,
+                preview,
+                updated_at_unix_ns,
+            ],
+        )
+        .map_err(std::io::Error::other)?;
+    if written != 1 {
+        return Err(std::io::Error::other(
+            "session write did not replace exactly one record",
+        ));
+    }
+    Ok(PersistedWrite {
+        summary: SessionSummary {
+            id: record.session_id,
+            model: record.model,
+            message_count: record.messages.len(),
+            cwd: record.cwd,
+            updated_at: Some(updated_at),
+            first_user_line: preview,
+        },
+        updated_at_unix_ns,
     })
 }
 

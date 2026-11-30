@@ -1,6 +1,6 @@
 # ADR-040: Replace interactive history only after reviewing a draft
 
-- **Status:** Proposed; the runtime and storage changes below are not implemented.
+- **Status:** Proposed. The private preview and storage transaction have implementation slices. Interactive Apply and Undo are not available.
 - **Date:** 2026-11-28
 - **Deciders:** Repository maintainer. The owner confirmed the threshold, retention, undo, and instruction-source policies in [Vikunja #1629](https://vikunja.wint3rmute.com/tasks/1629).
 - **Spec:** #1629. Related: [read-only context breakdown, #1567](https://vikunja.wint3rmute.com/tasks/1567).
@@ -30,12 +30,14 @@ At the interactive hard threshold, the default is to block the next model turn f
 - **Block every mode for review:** unattended jobs could never progress. Enabling compaction in named one-shot sessions would break ADR-036's saved-prefix contract.
 - **Keep undo active after a subsequent model turn:** a restore could silently erase new tool results. Archive inspection remains useful after undo expires.
 
+The storage slice compares JSON values and generation under the writer epoch, not the serialized byte order. It normalizes documented optional record fields but does not discard unknown fields when comparing. It refuses a mismatch, including an unsaved live turn. The caller must persist the current state and revalidate the draft under mutation admission; it must not substitute an older disk read. A stale base, invalid cut, superseded writer, and storage failure are distinct outcomes. The transaction archives the exact stored bytes. A session deletion trigger removes that session’s archive rows even when an older schema-v1 process performs the deletion. This is logical deletion, not a secure-erasure guarantee. The extension is created on first Apply; normal sessions, exports and named one-shot records need no format migration.
+
 Archiving costs disk space. Regenerating drafts costs model usage. Avoid creating archives for cancelled or superseded drafts. Count actual summary calls even when a draft is rejected. Do not charge an archive or summary to `/context`.
 
 ## Confirmation and revisit
 
 Use a loopback provider and a restartable real daemon. Capture old history, issue draft and cancel, and compare stored and outgoing messages byte for byte. Apply an edited summary; inspect the next request for the edit, intact pins and tool-call/result pairs. Exercise undo both before and after a model turn starts. Fail a store transaction and kill the daemon around commit; require fully old or fully new history, not a mix. Try a stale draft from a second client. Test instruction changes with explicit-only and confined launch policies. Verify a headless caller never waits for approval and named sessions keep their previous contract.
 
-Revisit if archives exhaust the state directory, if one session needs competing review drafts, or if undo must branch after a model turn. Open implementation questions include the private archive schema, negotiated protocol fields, and routing review capabilities across clients. Hooks, pin selection, partial ranges and threshold metrics are tracked in #1629; this ADR does not claim those features exist.
+Revisit if archives exhaust the state directory, if one session needs competing review drafts, or if undo must branch after a model turn. Open implementation questions include negotiated Apply/Undo protocol fields and routing review capabilities across clients. Hooks, pin selection, partial ranges and threshold metrics are tracked in #1629; this ADR does not claim those features exist.
 
-_Anchors:_ src/agent.rs::AgentSession::compact, src/compaction.rs::choose_cut, src/session_core.rs::SessionCore::clear_history, src/session_store.rs::SessionStore::save_acp_generation_result, src/session_store.rs::SessionStore::delete_writer, src/prompts.rs::load_agent_instructions_explicit_only
+_Anchors:_ src/session_store/compaction.rs::SessionStore::apply_reviewed_compaction, src/agent.rs::AgentSession::compact, src/compaction.rs::choose_cut, src/session_core.rs::SessionCore::clear_history, src/session_store.rs::SessionStore::save_acp_generation_result, src/session_store.rs::SessionStore::delete_writer, src/prompts.rs::load_agent_instructions_explicit_only
