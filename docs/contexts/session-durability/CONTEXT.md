@@ -1,6 +1,6 @@
 # Session durability
 
-Date: 2026-11-21
+Date: 2026-11-28
 
 - **Canonical history:** The live AgentSession messages after a terminal turn commit.
 - **Turn journal:** The authoritative in-memory suffix for a staged prompt or retry.
@@ -8,6 +8,7 @@ Date: 2026-11-21
 - **Checkpoint boundary:** An accepted prompt, completed provider response, or completed tool result. It excludes streamed-token fragments.
 - **Owner lock:** The `flock` that the live writing process holds on `locks/<session-id>.lock`. Another process cannot claim the session while it is held. The OS releases it when the owner exits.
 - **Writer epoch:** The store's ownership fence. An old runtime cannot overwrite a new owner's saves.
+- **Compaction archive:** The private pre-apply session payload retained in the same SQLite transaction as its replacement. It is not a portable session export or permission to undo. See [proposed ADR-040](../../adr/040-reviewed-interactive-compaction.md).
 - **Capture generation:** The monotonically ordered payload identity that prevents a late write from replacing a newer snapshot.
 - **One-shot session (ADR-036):** A named `daimonos agent` conversation that a later invocation can continue with `--resume`. It has one writer and its own store directory.
 - **Prefix record (ADR-036):** The part of a one-shot session record that lets a resume reproduce the request prefix: provider, system prompt text, and one digest for each tool schema, in order.
@@ -21,4 +22,4 @@ Date: 2026-11-21
 [ADR-036](../../adr/036-oneshot-sessions-and-json-result.md) adds named and resumable one-shot sessions.
 [The investigation log](../../investigations/2026-10-28-acp-crash-history.md) records the reproduction and repair checks.
 
-_Anchors:_ src/session_store.rs::SessionStore::claim_writer, src/agent.rs::TurnJournalWriter, src/session_core.rs::SessionCore::configure_turn_checkpoint, src/session_core.rs::TurnController::wait_idle, src/acp_cmd.rs::shutdown_session_handles_with, src/oneshot_session.rs::open, src/oneshot_session.rs::PrefixRecord
+_Anchors:_ src/session_store/compaction.rs::SessionStore::apply_reviewed_compaction, src/session_store.rs::SessionStore::claim_writer, src/agent.rs::TurnJournalWriter, src/session_core.rs::SessionCore::configure_turn_checkpoint, src/session_core.rs::TurnController::wait_idle, src/acp_cmd.rs::shutdown_session_handles_with, src/oneshot_session.rs::open, src/oneshot_session.rs::PrefixRecord
