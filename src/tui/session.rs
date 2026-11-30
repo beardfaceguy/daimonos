@@ -65,8 +65,16 @@ pub struct TuiSessionList {
     pub incomplete: bool,
 }
 
+pub(super) struct PreviewPanel {
+    pub summary: String,
+    pub turns: Option<usize>, // None until a correlated server reply arrives.
+    pub scroll: usize,
+    pub through_seq: Option<u64>,
+}
+
 pub struct TuiSession {
     pub(super) context_panel: Option<u16>,
+    pub(super) preview: Option<PreviewPanel>,
     active: ActiveSession,
     command_timeout: Duration,
     controller_factory: Option<ControllerFactory>,
@@ -217,6 +225,7 @@ impl TuiSession {
                             context_panel: None,
                             sync_target: None,
                             session_list: None,
+                            preview: None,
                         });
                     }
                     SessionControllerEvent::AttachFailed { code, message } => {
@@ -275,6 +284,7 @@ impl TuiSession {
     }
 
     fn clear_pending_operations(&mut self) {
+        self.preview = None;
         self.pending_operations.clear();
         self.pending_request_ids.clear();
     }
@@ -517,7 +527,16 @@ impl TuiSession {
             return Err(ControllerSendError::OperationInFlight);
         }
         let pending = pending_operation(&command);
+        let is_preview = matches!(command, SessionControllerCommand::PreviewCompaction);
         self.active.controller.try_send(command)?;
+        if is_preview {
+            self.preview = Some(PreviewPanel {
+                summary: String::new(),
+                turns: None,
+                through_seq: None,
+                scroll: 0,
+            });
+        }
         if let Some(pending) = pending {
             self.pending_operations.insert(operation, pending);
         }
@@ -744,6 +763,7 @@ impl TuiSession {
             SessionControllerEvent::StateChanged { mut state, outcome } => {
                 match &outcome {
                     SessionClientOutcome::RequestedSync { expected_seq } => {
+                        self.preview = None;
                         self.sync_target =
                             Some(self.sync_target.unwrap_or_default().max(*expected_seq));
                     }
@@ -752,8 +772,42 @@ impl TuiSession {
                         self.clear_pending_operations();
                     }
                     SessionClientOutcome::AppliedEvent(seq) => {
+                        if self
+                            .preview
+                            .as_ref()
+                            .and_then(|panel| panel.through_seq)
+                            .is_some_and(|base| *seq > base)
+                        {
+                            self.preview = None;
+                            state.push_system_message("Session changed; draft discarded.");
+                        }
                         if self.sync_target.is_some_and(|target| *seq >= target) {
                             self.sync_target = None;
+                        }
+                    }
+                    SessionClientOutcome::CompactionPreview {
+                        request_id,
+                        through_seq,
+                        evicted_turns,
+                        summary,
+                    } => {
+                        if self.pending_request_ids.remove(request_id) == Some("preview_compaction")
+                        {
+                            self.pending_operations.remove("preview_compaction");
+                            if self.sync_target.is_some() || state.last_seq() > *through_seq {
+                                self.preview = None;
+                                state.push_system_message(
+                                    "Session changed; request another preview.",
+                                );
+                            } else if let Some(panel) = self.preview.as_mut() {
+                                panel.through_seq = Some(*through_seq);
+                                panel.summary = crate::tui::render::sanitize(summary);
+                                panel.turns = Some(*evicted_turns);
+                            } else {
+                                state.push_system_message(
+                                    "Draft completed before cancellation. History unchanged.",
+                                );
+                            }
                         }
                     }
                     SessionClientOutcome::CommandResult {
@@ -774,6 +828,9 @@ impl TuiSession {
                             .and_then(|request_id| self.pending_request_ids.remove(request_id))
                         {
                             self.pending_operations.remove(operation);
+                            if operation == "preview_compaction" {
+                                self.preview = None;
+                            }
                         }
                     }
                     _ => {}
@@ -845,6 +902,9 @@ impl TuiSession {
                 TuiSessionUpdate::Updated
             }
             SessionControllerEvent::CommandRejected { operation, message } => {
+                if operation == "preview_compaction" {
+                    self.preview = None;
+                }
                 self.pending_operations.remove(operation);
                 self.active
                     .state
@@ -970,17 +1030,24 @@ mod tests {
     }
 
     async fn accept_attach(server: &impl ClientTransport, session_id: &str) {
+        accept_attach_with_preview(server, session_id, true).await;
+    }
+
+    async fn accept_attach_with_preview(
+        server: &impl ClientTransport,
+        session_id: &str,
+        enabled: bool,
+    ) {
         let Some(ClientMessage::Attach { client, .. }) = server.recv().await.unwrap() else {
             panic!("expected attach");
         };
         assert_eq!(client.kind, ClientKind::Terminal);
+        let mut ack = serde_json::json!({"type":"attach_ok", "protocol_version":PROTOCOL_VERSION, "session_id":session_id, "granted_capabilities":interactive_capabilities(), "seq":0});
+        if enabled {
+            ack["compaction_preview"] = true.into();
+        } // Older v3 daemons omit the field entirely.
         server
-            .send(&ServerMessage::AttachOk {
-                protocol_version: PROTOCOL_VERSION,
-                session_id: session_id.to_string(),
-                granted_capabilities: interactive_capabilities(),
-                seq: 0,
-            })
+            .send(&serde_json::from_value(ack).unwrap())
             .await
             .unwrap();
         server
@@ -1030,6 +1097,7 @@ mod tests {
         };
         server
             .send(&ServerMessage::AttachOk {
+                compaction_preview: true,
                 protocol_version: PROTOCOL_VERSION,
                 session_id: "session-a".to_string(),
                 granted_capabilities: vec![ClientCapability::Observe],
@@ -1064,6 +1132,7 @@ mod tests {
         let _ = server.recv().await.unwrap();
         server
             .send(&ServerMessage::AttachOk {
+                compaction_preview: true,
                 protocol_version: PROTOCOL_VERSION,
                 session_id: "session-a".to_string(),
                 granted_capabilities: required_capabilities(),
@@ -1138,6 +1207,7 @@ mod tests {
         ));
         server
             .send(&ServerMessage::AttachOk {
+                compaction_preview: true,
                 protocol_version: PROTOCOL_VERSION,
                 session_id: "session-a".to_string(),
                 granted_capabilities: interactive_capabilities(),
@@ -1557,6 +1627,7 @@ mod tests {
         ));
         target_server
             .send(&ServerMessage::AttachOk {
+                compaction_preview: true,
                 protocol_version: PROTOCOL_VERSION,
                 session_id: "session-b".to_string(),
                 granted_capabilities: interactive_capabilities(),
@@ -1734,6 +1805,7 @@ mod tests {
         assert!(matches!(message, Some(ClientMessage::Attach { .. })));
         target_server
             .send(&ServerMessage::AttachOk {
+                compaction_preview: true,
                 protocol_version: PROTOCOL_VERSION,
                 session_id: "session-b".to_string(),
                 granted_capabilities: interactive_capabilities(),
@@ -1790,6 +1862,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         target_server
             .send(&ServerMessage::AttachOk {
+                compaction_preview: true,
                 protocol_version: PROTOCOL_VERSION,
                 session_id: "session-b".to_string(),
                 granted_capabilities: interactive_capabilities(),
@@ -1845,6 +1918,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         target_server
             .send(&ServerMessage::AttachOk {
+                compaction_preview: true,
                 protocol_version: PROTOCOL_VERSION,
                 session_id: "session-b".into(),
                 granted_capabilities: interactive_capabilities(),
@@ -1938,6 +2012,7 @@ mod tests {
         ));
         reconnect_server
             .send(&ServerMessage::AttachOk {
+                compaction_preview: true,
                 protocol_version: PROTOCOL_VERSION,
                 session_id: "session-b".to_string(),
                 granted_capabilities: interactive_capabilities(),
@@ -2343,6 +2418,198 @@ mod tests {
         .expect("overflow failure should reach the TUI");
         assert!(message.contains("event queue overflowed"));
         session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn older_daemon_rejects_compaction_preview_without_losing_session() {
+        tokio::time::timeout(Duration::from_secs(3),async {
+            let (server,controller)=controller();
+            let attach=tokio::spawn(async move{TuiSession::attach(controller,Duration::from_secs(1)).await});
+            accept_attach_with_preview(&server,"old",false).await;
+            let mut session=attach.await.unwrap().unwrap();
+            session.try_send(SessionControllerCommand::PreviewCompaction).unwrap();
+            assert!(session.preview.is_some());
+            assert!(matches!(session.next_update().await,TuiSessionUpdate::Updated));
+            assert!(session.preview.is_none());
+            assert!(session.state().transcript().iter().any(|r|r.text.contains("does not offer compaction preview")));
+            session.try_send(SessionControllerCommand::Prompt{text:"ordinary turn".into()}).unwrap();
+            assert!(matches!(server.recv().await.unwrap(),Some(ClientMessage::Prompt{text,..}) if text=="ordinary turn"));
+            session.shutdown().await;
+        }).await.expect("older daemon rejected the session instead of the command");
+    }
+
+    #[tokio::test]
+    async fn correlated_compaction_preview_failure_closes_panel() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (server, controller) = controller();
+            let attach = tokio::spawn(async move {
+                TuiSession::attach(controller, Duration::from_secs(1)).await
+            });
+            accept_attach(&server, "session").await;
+            let mut session = attach.await.unwrap().unwrap();
+            session
+                .try_send(SessionControllerCommand::PreviewCompaction)
+                .unwrap();
+            let Some(ClientMessage::PreviewCompaction { request_id }) =
+                server.recv().await.unwrap()
+            else {
+                panic!("expected preview")
+            };
+            server
+                .send(&ServerMessage::Error {
+                    request_id: Some(request_id),
+                    code: "preview_stale".into(),
+                    message: "No compaction was applied.".into(),
+                })
+                .await
+                .unwrap();
+            while session.preview.is_some() {
+                session.next_update().await;
+            }
+            assert!(!session
+                .pending_operations
+                .contains_key("preview_compaction"));
+            assert!(session
+                .state()
+                .transcript()
+                .iter()
+                .any(|r| r.text.contains("preview_stale")));
+            session.shutdown().await;
+        })
+        .await
+        .expect("preview error deadline");
+    }
+
+    #[tokio::test]
+    async fn completed_compaction_preview_expires_on_a_new_event() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (server, controller) = controller();
+            let attach = tokio::spawn(async move {
+                TuiSession::attach(controller, Duration::from_secs(1)).await
+            });
+            accept_attach(&server, "session").await;
+            let mut session = attach.await.unwrap().unwrap();
+            session
+                .try_send(SessionControllerCommand::PreviewCompaction)
+                .unwrap();
+            let Some(ClientMessage::PreviewCompaction { request_id }) =
+                server.recv().await.unwrap()
+            else {
+                panic!("expected preview")
+            };
+            server
+                .send(&ServerMessage::CompactionPreview {
+                    request_id,
+                    through_seq: 0,
+                    evicted_turns: 1,
+                    summary: "private".into(),
+                })
+                .await
+                .unwrap();
+            while session.preview.as_ref().and_then(|p| p.turns).is_none() {
+                session.next_update().await;
+            }
+            server
+                .send(&ServerMessage::Event {
+                    seq: 1,
+                    event: crate::session_protocol::SessionEvent::ConversationCleared,
+                })
+                .await
+                .unwrap();
+            while session.preview.is_some() {
+                session.next_update().await;
+            }
+            assert!(session
+                .state()
+                .transcript()
+                .iter()
+                .any(|r| r.text.contains("draft discarded")));
+            session.shutdown().await;
+        })
+        .await
+        .expect("preview invalidation deadline");
+    }
+
+    #[tokio::test]
+    async fn a_compaction_preview_is_private_and_discardable() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (server, controller) = controller();
+            let attach = tokio::spawn(async move {
+                TuiSession::attach(controller, Duration::from_secs(1)).await
+            });
+            accept_attach(&server, "session").await;
+            let mut session = attach.await.unwrap().unwrap();
+            session
+                .try_send(SessionControllerCommand::PreviewCompaction)
+                .unwrap();
+            let Some(ClientMessage::PreviewCompaction { request_id }) =
+                server.recv().await.unwrap()
+            else {
+                panic!("expected preview")
+            };
+            server
+                .send(&ServerMessage::CompactionPreview {
+                    request_id,
+                    through_seq: 0,
+                    evicted_turns: 2,
+                    summary: "private draft".into(),
+                })
+                .await
+                .unwrap();
+            while session
+                .preview
+                .as_ref()
+                .and_then(|panel| panel.turns)
+                .is_none()
+            {
+                session.next_update().await;
+            }
+            assert_eq!(session.preview.take().unwrap().summary, "private draft");
+            assert!(session
+                .state()
+                .transcript()
+                .iter()
+                .all(|row| !row.text.contains("private draft")));
+            session
+                .try_send(SessionControllerCommand::PreviewCompaction)
+                .unwrap();
+            let Some(ClientMessage::PreviewCompaction { request_id }) =
+                server.recv().await.unwrap()
+            else {
+                panic!("expected second preview")
+            };
+            // Simulate Esc racing with an already-written server reply.
+            session.preview = None;
+            session
+                .try_send(SessionControllerCommand::CancelCompactionPreview)
+                .unwrap();
+            server
+                .send(&ServerMessage::CompactionPreview {
+                    request_id,
+                    through_seq: 0,
+                    evicted_turns: 1,
+                    summary: "late private draft".into(),
+                })
+                .await
+                .unwrap();
+            while !session
+                .state()
+                .transcript()
+                .iter()
+                .any(|r| r.text.contains("completed before cancellation"))
+            {
+                session.next_update().await;
+            }
+            assert!(session.preview.is_none());
+            assert!(session
+                .state()
+                .transcript()
+                .iter()
+                .all(|r| !r.text.contains("late private draft")));
+            session.shutdown().await;
+        })
+        .await
+        .expect("preview deadline");
     }
 
     #[tokio::test]

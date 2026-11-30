@@ -276,6 +276,26 @@ async fn run_event_loop(
                     draw_tui(terminal, composer, scroll, no_color, session, mode)?;
                     continue;
                 }
+                if let Some(panel) = session.preview.as_mut() {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('q') => {
+                            let pending = panel.turns.is_none();
+                            session.preview = None;
+                            if pending {
+                                queue(
+                                    session,
+                                    SessionControllerCommand::CancelCompactionPreview,
+                                    "cancel_compaction_preview",
+                                );
+                            }
+                        }
+                        KeyCode::Down => panel.scroll = panel.scroll.saturating_add(1),
+                        KeyCode::Up => panel.scroll = panel.scroll.saturating_sub(1),
+                        _ => {}
+                    }
+                    draw_tui(terminal, composer, scroll, no_color, session, mode)?;
+                    continue;
+                }
                 if let Some(offset) = session.context_panel.as_mut() {
                     match key.code {
                         KeyCode::Up => *offset = offset.saturating_sub(1),
@@ -329,7 +349,7 @@ async fn run_event_loop(
                 }
             }
             Event::Paste(text) => {
-                if session.context_panel.is_some() {
+                if session.context_panel.is_some() || session.preview.is_some() {
                     continue;
                 }
                 composer.insert_str(&text);
@@ -370,6 +390,10 @@ fn draw_tui(
             },
         );
         if session.context_panel.is_none() && session.state().active_approval().is_none() {
+            if let Some(panel) = &session.preview {
+                super::render::render_compaction_preview(panel, frame.area(), frame.buffer_mut());
+                return;
+            }
             if let Some(position) = super::composer_cursor_position_at(
                 composer.as_str(),
                 composer.cursor(),
@@ -458,12 +482,11 @@ fn handle_command(
         UiCommand::Clear | UiCommand::Usage => {
             notice(session, "command unavailable while a turn is running");
         }
-        UiCommand::Compact => {
-            notice(
-                session,
-                "manual compaction awaits daemon-authoritative protocol support",
-            );
-        }
+        UiCommand::Compact => queue(
+            session,
+            SessionControllerCommand::PreviewCompaction,
+            "preview_compaction",
+        ),
         UiCommand::Unknown(command) => notice(session, format!("unknown command: {command}")),
         UiCommand::Model(Some(_)) => {
             notice(session, "command unavailable while a turn is running");

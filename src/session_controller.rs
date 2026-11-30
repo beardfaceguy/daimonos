@@ -54,6 +54,8 @@ pub enum SessionControllerCommand {
     },
     StopSession,
     ClearHistory,
+    PreviewCompaction,
+    CancelCompactionPreview,
     GetUsage,
     ListSessions {
         cursor: Option<String>,
@@ -74,6 +76,8 @@ impl SessionControllerCommand {
             Self::SetConfig { .. } => "set_config",
             Self::StopSession => "stop_session",
             Self::ClearHistory => "clear_history",
+            Self::PreviewCompaction => "preview_compaction",
+            Self::CancelCompactionPreview => "cancel_compaction_preview",
             Self::GetUsage => "get_usage",
             Self::ListSessions { .. } => "list_sessions",
             Self::Sync => "sync",
@@ -91,6 +95,8 @@ impl SessionControllerCommand {
                 | Self::Approve { .. }
                 | Self::SetConfig { .. }
                 | Self::StopSession
+                | Self::PreviewCompaction
+                | Self::CancelCompactionPreview
                 | Self::ClearHistory
                 | Self::ListSessions { .. }
         )
@@ -626,6 +632,14 @@ async fn handle_command<T: FrontendTransport>(
             SessionControllerCommand::ClearHistory => {
                 client.clear_history().await.map(|id| (Some(id), None))
             }
+            SessionControllerCommand::PreviewCompaction => client
+                .request_compaction_preview(false)
+                .await
+                .map(|id| (Some(id), None)),
+            SessionControllerCommand::CancelCompactionPreview => client
+                .request_compaction_preview(true)
+                .await
+                .map(|id| (Some(id), None)),
             SessionControllerCommand::GetUsage => {
                 client.get_usage().await.map(|id| (Some(id), None))
             }
@@ -661,6 +675,14 @@ async fn handle_command<T: FrontendTransport>(
             SessionControllerEvent::AttachFailed {
                 code,
                 message: reason,
+            },
+        ),
+        Err(error @ SessionClientError::PreviewUnsupported) => emit(
+            events,
+            epoch,
+            SessionControllerEvent::CommandRejected {
+                operation,
+                message: error.to_string(),
             },
         ),
         Err(error) => emit_failure(events, epoch, operation, &error),
@@ -708,6 +730,7 @@ mod tests {
         };
         server
             .send(&ServerMessage::AttachOk {
+                compaction_preview: false,
                 protocol_version: PROTOCOL_VERSION,
                 session_id: session_id.to_string(),
                 granted_capabilities: vec![ClientCapability::Observe, ClientCapability::Prompt],
@@ -827,6 +850,7 @@ mod tests {
         assert_ne!(client.id, original_client.id);
         reconnect_server
             .send(&ServerMessage::AttachOk {
+                compaction_preview: false,
                 protocol_version: PROTOCOL_VERSION,
                 session_id: session_id.clone(),
                 granted_capabilities: vec![ClientCapability::Observe, ClientCapability::Prompt],
@@ -922,6 +946,7 @@ mod tests {
         assert_ne!(client.id, original_client.id);
         reconnect_server
             .send(&ServerMessage::AttachOk {
+                compaction_preview: false,
                 protocol_version: PROTOCOL_VERSION,
                 session_id,
                 granted_capabilities: vec![ClientCapability::Observe],

@@ -156,6 +156,7 @@ pub type CompactionHook = Box<dyn Fn(&CompactionEvent) + Send + Sync>;
 
 /// `--debug-tokens` config: where to append one JSON line per LLM API call,
 /// and which subcommand (`agent`/`chat`/...) is logging it.
+#[derive(Clone)]
 pub struct TokenLogConfig {
     pub path: PathBuf,
     pub label: String,
@@ -2593,6 +2594,129 @@ pub struct TurnResult {
     pub evidence: crate::evidence::EvidenceLedger,
 }
 
+/// Own the immutable summary inputs so manual preview never holds the session lock over provider I/O.
+pub(crate) struct SummaryRequest {
+    preview_spend: std::sync::Arc<std::sync::Mutex<Usage>>,
+    context: Context,
+    opts: CompleteOpts,
+    provider: std::sync::Arc<dyn LlmProvider>,
+    ordinal: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    token_log: Option<TokenLogConfig>,
+    model: String,
+    cut: usize,
+    evicted_turns: usize,
+    tokens_before: u64,
+    span: crate::observability::CompactionSpan,
+}
+
+impl SummaryRequest {
+    pub(crate) async fn preview(self) -> Option<(usize, String)> {
+        let spend = self.preview_spend.clone();
+        let (draft, usage) = self.generate(1).await;
+        // No await between the completed provider response and charging it. An
+        // abandoned response has unknown usage, never a fabricated zero receipt.
+        let mut tracked = spend.lock().unwrap_or_else(|e| e.into_inner());
+        *tracked = accumulate_usage(std::mem::take(&mut *tracked), usage);
+        draft.summary.map(|s| (draft.evicted_turns, s))
+    }
+
+    async fn generate(self, max_attempts: usize) -> (CompactionDraft, Usage) {
+        let mut usage = Usage::default();
+        let mut summary_text: Option<String> = None;
+        let mut summary_attempts: u64 = 0;
+        async {
+            for _ in 0..max_attempts {
+                summary_attempts += 1;
+                let ordinal = self
+                    .ordinal
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let generation = crate::observability::GenerationSpan::new(
+                    crate::observability::GenerationMetadata {
+                        kind: "compaction_summary",
+                        model: &self.opts.model,
+                        max_tokens: self.opts.max_tokens,
+                        thinking: self.opts.thinking.clone(),
+                        temperature: self.opts.temperature,
+                        ordinal,
+                        tools_exposed: 0,
+                        stable_prefix_len: 0,
+                    },
+                );
+                let resp = self
+                    .provider
+                    .complete(&self.context, &self.opts)
+                    .instrument(generation.span().clone())
+                    .await;
+                generation.finish(&resp);
+                usage = accumulate_usage(std::mem::take(&mut usage), resp.usage.clone());
+                if let Some(log_cfg) = &self.token_log {
+                    let context_composition =
+                        crate::context_metrics::measure_context(&self.context);
+                    log_token_usage(
+                        log_cfg,
+                        &self.model,
+                        &resp.usage,
+                        Some(&GenerationLogMetadata {
+                            kind: "compaction_summary",
+                            ordinal,
+                            stop_reason: &resp.stop_reason,
+                            response_tool_calls: 0,
+                            context: &context_composition,
+                            // Compaction issues no tool calls, so no script ops.
+                            script_ops_total: 0,
+                            script_ops_max: 0,
+                        }),
+                    );
+                }
+                if resp.error_message.is_none() {
+                    let text: String = resp
+                        .content
+                        .iter()
+                        .filter_map(|b| {
+                            if let ContentBlock::Text(t) = b {
+                                Some(t.as_str())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !text.trim().is_empty() {
+                        summary_text = Some(text.trim().to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        .instrument(self.span.span().clone())
+        .await;
+
+        (
+            CompactionDraft {
+                cut: self.cut,
+                evicted_turns: self.evicted_turns,
+                tokens_before: self.tokens_before,
+                model: self.model,
+                attempts: summary_attempts,
+                summary: summary_text,
+                span: self.span,
+            },
+            usage,
+        )
+    }
+}
+
+/// A candidate replacement, never installed by drafting (proposed ADR-040).
+struct CompactionDraft {
+    cut: usize,
+    evicted_turns: usize,
+    tokens_before: u64,
+    model: String,
+    attempts: u64,
+    summary: Option<String>,
+    span: crate::observability::CompactionSpan,
+}
+
 /// A stateful, re-promptable agent conversation wrapping the one-shot [`run`]
 /// loop: holds the provider, the tool `Session`, the loop config (incl. the
 /// safety hook), and the running message history + accumulated usage. Shared
@@ -2608,6 +2732,7 @@ pub struct AgentSession {
     config: AgentConfig,
     messages: Vec<Message>,
     total_usage: Usage,
+    preview_spend: std::sync::Arc<std::sync::Mutex<Usage>>,
     /// The last API call's measured window occupancy
     /// (`Usage::prompt_tokens()`), read by the proactive compaction trigger
     /// (ADR-002). 0 = not yet measured (fresh/resumed session, or the
@@ -2635,6 +2760,7 @@ impl AgentSession {
             config,
             messages: Vec::new(),
             total_usage: Usage::default(),
+            preview_spend: Default::default(),
             last_prompt_tokens: 0,
             inflight_turn: None,
             turn_checkpoint: None,
@@ -3048,6 +3174,23 @@ impl AgentSession {
     /// structural drop with a marker on repeated failure). Returns `None`
     /// when compaction is off or nothing is evictable.
     async fn compact(&mut self, trigger: &str) -> Option<CompactionEvent> {
+        let draft = self.draft_compaction(trigger).await?;
+        // Only this legacy automatic path can fall back to structural truncation.
+        Some(self.apply_automatic_compaction(draft))
+    }
+
+    /// The provider call can consume usage. It must not change canonical history.
+    async fn draft_compaction(&mut self, trigger: &str) -> Option<CompactionDraft> {
+        let (draft, usage) = self.summary_request(trigger)?.generate(2).await;
+        self.account_summary_usage(usage);
+        Some(draft)
+    }
+
+    pub(crate) fn account_summary_usage(&mut self, usage: Usage) {
+        self.total_usage = accumulate_usage(std::mem::take(&mut self.total_usage), usage);
+    }
+
+    pub(crate) fn summary_request(&self, trigger: &str) -> Option<SummaryRequest> {
         let policy = self.config.compaction.as_ref()?;
         let cut = compaction::choose_cut(&self.messages, policy.target_tokens())?;
         let summary_model = policy
@@ -3102,80 +3245,32 @@ impl AgentSession {
             tools: vec![],
             stable_prefix_len: 0,
         };
-        // One attempt + one retry (ADR-002 Q4); its tokens count toward the
-        // session's cumulative usage like any other call. The whole loop is
-        // instrumented under the compaction span so each summary
-        // llm.generation nests beneath context.compaction (D4).
-        let mut summary_text: Option<String> = None;
-        let mut summary_attempts: u64 = 0;
-        async {
-            for _ in 0..2 {
-                summary_attempts += 1;
-                let ordinal = self
-                    .config
-                    .generation_ordinal
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let generation = crate::observability::GenerationSpan::new(
-                    crate::observability::GenerationMetadata {
-                        kind: "compaction_summary",
-                        model: &opts.model,
-                        max_tokens: opts.max_tokens,
-                        thinking: opts.thinking.clone(),
-                        temperature: opts.temperature,
-                        ordinal,
-                        tools_exposed: 0,
-                        stable_prefix_len: 0,
-                    },
-                );
-                let resp = self
-                    .provider
-                    .complete(&ctx, &opts)
-                    .instrument(generation.span().clone())
-                    .await;
-                generation.finish(&resp);
-                self.total_usage =
-                    accumulate_usage(std::mem::take(&mut self.total_usage), resp.usage.clone());
-                if let Some(log_cfg) = &self.config.token_log {
-                    let context_composition = crate::context_metrics::measure_context(&ctx);
-                    log_token_usage(
-                        log_cfg,
-                        &summary_model,
-                        &resp.usage,
-                        Some(&GenerationLogMetadata {
-                            kind: "compaction_summary",
-                            ordinal,
-                            stop_reason: &resp.stop_reason,
-                            response_tool_calls: 0,
-                            context: &context_composition,
-                            // Compaction issues no tool calls, so no script ops.
-                            script_ops_total: 0,
-                            script_ops_max: 0,
-                        }),
-                    );
-                }
-                if resp.error_message.is_none() {
-                    let text: String = resp
-                        .content
-                        .iter()
-                        .filter_map(|b| {
-                            if let ContentBlock::Text(t) = b {
-                                Some(t.as_str())
-                            } else {
-                                None
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    if !text.trim().is_empty() {
-                        summary_text = Some(text.trim().to_string());
-                        break;
-                    }
-                }
-            }
-        }
-        .instrument(compaction_span.span().clone())
-        .await;
+        Some(SummaryRequest {
+            preview_spend: self.preview_spend.clone(),
+            context: ctx,
+            opts,
+            provider: self.provider.clone(),
+            ordinal: self.config.generation_ordinal.clone(),
+            token_log: self.config.token_log.clone(),
+            model: summary_model,
+            cut,
+            evicted_turns,
+            tokens_before: est_tokens_before,
+            span: compaction_span,
+        })
+    }
 
+    /// Used immediately under the same exclusive session borrow, never for a saved client draft.
+    fn apply_automatic_compaction(&mut self, draft: CompactionDraft) -> CompactionEvent {
+        let CompactionDraft {
+            cut,
+            evicted_turns,
+            tokens_before: est_tokens_before,
+            model: summary_model,
+            attempts: summary_attempts,
+            summary: summary_text,
+            span: compaction_span,
+        } = draft;
         let fallback_drop = summary_text.is_none();
         let replacement = match &summary_text {
             Some(text) => compaction::summary_message(text),
@@ -3213,7 +3308,7 @@ impl AgentSession {
         if let Some(hook) = &self.config.on_compaction {
             hook(&event);
         }
-        Some(event)
+        event
     }
 
     /// Preview the configured prompt before the first provider request. No file or tool I/O.
@@ -3263,8 +3358,14 @@ impl AgentSession {
     }
 
     /// Usage accumulated across every turn this session.
-    pub fn total_usage(&self) -> &Usage {
-        &self.total_usage
+    pub fn total_usage(&self) -> Usage {
+        accumulate_usage(
+            self.total_usage.clone(),
+            self.preview_spend
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        )
     }
 
     /// Reset the conversation (e.g. REPL `/clear`); cumulative usage is kept.
@@ -7883,6 +7984,54 @@ mod tests {
     /// cut-sizing sees real weight per turn.
     fn big_text(tag: &str) -> String {
         format!("{tag} {}", "x".repeat(4000))
+    }
+
+    #[tokio::test]
+    async fn discarded_compaction_preview_accounts_the_completed_response_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = AgentSession::new(
+            Box::new(RecordingProvider::new(vec![end_turn_with_usage(
+                "draft only",
+                17,
+            )])),
+            session_in(dir.path()),
+            compaction_config(test_policy()),
+        );
+        session.set_history(vec![
+            Message::user(big_text("old")),
+            Message::user(big_text("new")),
+        ]);
+        let request = session.summary_request("manual_preview").unwrap();
+        drop(request.preview().await.unwrap());
+        assert_eq!(session.total_usage().input, 17);
+        assert_eq!(session.total_usage().input, 17);
+        assert_eq!(session.history().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn drafting_summary_leaves_canonical_history_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = AgentSession::new(
+            Box::new(RecordingProvider::new(vec![end_turn_with_usage(
+                "draft text",
+                12,
+            )])),
+            session_in(dir.path()),
+            compaction_config(test_policy()),
+        );
+        session.set_history(vec![
+            Message::user(big_text("evict")),
+            Message::assistant("a1"),
+            Message::user(big_text("keep")),
+            Message::assistant("a2"),
+        ]);
+        let before = serde_json::to_vec(session.history()).unwrap();
+        let draft = session.draft_compaction("manual").await.unwrap();
+        assert_eq!(draft.summary.as_deref(), Some("draft text"));
+        assert_eq!(draft.cut, 2);
+        drop(draft); // Cancel before apply.
+        assert_eq!(serde_json::to_vec(session.history()).unwrap(), before);
+        assert_eq!(session.total_usage().input, 12);
     }
 
     #[tokio::test]

@@ -57,7 +57,7 @@ Commands:
   /usage             show token usage and cost
   /context           inspect the last request and its context budget
   /model [id]        switch model (no id opens the picker)
-  /compact           compact context now
+  /compact           preview a compaction summary; Esc discards it
   /interrupt, /stop  interrupt the in-flight turn
   /quit, /exit       detach the TUI; the daemon session keeps running
   /detach            detach the TUI; the daemon session keeps running

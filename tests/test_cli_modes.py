@@ -356,6 +356,66 @@ def test_interactive_context_panel_reads_last_request_without_calling_provider(d
         provider.close()
 
 
+def test_manual_compaction_preview_discard_preserves_next_request(daimonos_binary, tmp_path):
+    import re
+    import termios
+    from test_agent_oneshot_sessions import FakeProvider, Harness, text_reply
+    from test_agent_env_precedence import stop_session_daemons
+
+    provider = FakeProvider([text_reply(s) for s in ("first-reply", "second-reply", "private-draft", "last-reply")])
+    harness = Harness(daimonos_binary, tmp_path, provider.port)
+    sock = tmp_path / "preview.sock"
+    harness.config.write_text(f'[session]\nsocket_path="{sock}"\n[analytics]\nenabled=false\n')
+    harness.agent_env.write_text(harness.agent_env.read_text().replace("COMPACTION=off", "COMPACTION=on") +
+                                "DAIMONOS_AGENT_CONTEXT_WINDOW=100000\nDAIMONOS_AGENT_OUTPUT_RESERVATION=10\n"
+                                "DAIMONOS_AGENT_COMPACTION_HIGH_WATER=0.9\nDAIMONOS_AGENT_COMPACTION_LOW_WATER=0.00001\n")
+    master, slave = pty.openpty()
+    termios.tcsetwinsize(slave, (32, 100))
+    proc = subprocess.Popen(harness.command("--interactive", "--no-color"), env=harness.environment(),
+                            stdin=slave, stdout=slave, stderr=subprocess.PIPE)
+    os.close(slave)
+
+    def wait_for(marker):
+        deadline = time.monotonic() + 10
+        output = b""
+        while time.monotonic() < deadline:
+            assert proc.poll() is None, proc.stderr.read()
+            if not select.select([master], [], [], 0.1)[0]:
+                continue
+            chunk = os.read(master, 65536)
+            if b"\x1b[6n" in chunk:
+                os.write(master, b"\x1b[1;1R")
+            output += chunk
+            if marker in re.sub(rb"\x1b\[[?0-9;:]*[a-zA-Z]", b"", output):
+                return
+        raise AssertionError(f"Missing {marker!r}: {output[-1000:]!r}")
+
+    try:
+        wait_for(b"session")
+        for prompt, reply in [(b"alpha", b"first-reply"), (b"bravo", b"second-reply"), (b"/compact", b"private-draft")]:
+            os.write(master, prompt + b"\r")
+            wait_for(reply)
+        os.write(master, b"qcharlie\r")
+        wait_for(b"last-reply")
+        os.write(master, b"/quit\r")
+        assert proc.wait(timeout=5) == 0
+        assert len(provider.requests) == 4
+        summary_request = provider.requests[2]
+        assert not summary_request.get("tools")
+        assert "alpha" in summary_request["messages"][-1]["content"]
+        original = provider.requests[1]["messages"]
+        following = provider.requests[3]["messages"]
+        assert following[:-2] == original
+        assert [m["content"] for m in following[-2:]] == ["second-reply", "charlie"]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        os.close(master)
+        stop_session_daemons(sock)
+        provider.close()
+
+
 def test_interactive_bootstrap_failure_is_actionable(daimonos_binary, tmp_path):
     socket_path = tmp_path / "failed-bootstrap.sock"
     config_path = tmp_path / "failed-bootstrap.toml"

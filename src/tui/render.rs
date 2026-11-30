@@ -374,6 +374,41 @@ fn current_model(state: &ViewState) -> Option<String> {
         .map(option_display)
 }
 
+/// Frontend-local preview only. Never add the model-generated draft to the timeline.
+pub(super) fn render_compaction_preview(
+    panel: &super::session::PreviewPanel,
+    area: Rect,
+    buf: &mut Buffer,
+) {
+    let modal = centered_rect(80, area.height.saturating_sub(2), area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Compaction preview | Up/Down | Esc discards ");
+    let inner = block.inner(modal);
+    let text = match panel.turns {
+        Some(n) => format!(
+            "Draft for {n} earlier turn(s). History unchanged.\n\n{}",
+            panel.summary
+        ),
+        None => "Generating draft. History unchanged.".into(),
+    };
+    // Wrap before scrolling so long single-line summaries remain readable.
+    let (rows, _, _) = wrap_composer(&text, inner.width.max(1) as usize);
+    let offset = panel
+        .scroll
+        .min(rows.lines().count().saturating_sub(inner.height as usize));
+    Clear.render(modal, buf);
+    block.render(modal, buf);
+    Paragraph::new(
+        rows.lines()
+            .skip(offset)
+            .take(inner.height as usize)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .render(inner, buf);
+}
+
 /// Centered modal for the active approval request. No-op when none is pending.
 fn render_approval_modal(
     state: &ViewState,

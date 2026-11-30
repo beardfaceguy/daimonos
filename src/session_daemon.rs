@@ -1670,8 +1670,17 @@ impl SessionDaemon {
                 .map(|snapshot| snapshot.seq)
                 .unwrap_or_else(|| attachment.core().events.latest_sequence()),
         };
+        let allow_preview = capability_policy.trust == ConnectionTrust::LocalOwner
+            && [
+                ClientCapability::Observe,
+                ClientCapability::Prompt,
+                ClientCapability::Configure,
+            ]
+            .iter()
+            .all(|c| attachment.has_capability(*c));
         transport
             .send(&ServerMessage::AttachOk {
+                compaction_preview: allow_preview,
                 protocol_version: crate::session_protocol::PROTOCOL_VERSION,
                 session_id: session_id.clone(),
                 granted_capabilities,
@@ -1699,6 +1708,11 @@ impl SessionDaemon {
         let mut replacement_receiver = attachment.replacement_receiver.clone();
         let mut replacement_open = true;
         let mut listing_snapshot = None;
+        // Drop in-flight provider work when the requesting attachment disappears.
+        let mut preview: Option<(
+            String,
+            futures_util::future::BoxFuture<'static, ServerMessage>,
+        )> = None;
         loop {
             tokio::select! {
                 incoming = transport.recv() => match incoming? {
@@ -1956,6 +1970,24 @@ impl SessionDaemon {
                                     })
                                     .await?;
                             }
+                        }
+                    }
+                    Some(message @ (ClientMessage::PreviewCompaction { .. } | ClientMessage::CancelCompactionPreview { .. })) => {
+                        if let Err(error) = limits.validate_client_message(&message) {
+                            transport.send(&ServerMessage::Error {request_id:None, code:"invalid_message".into(),message:error.to_string()}).await?;
+                            continue;
+                        }
+                        let id = request_id(&message).expect("preview request id");
+                        if !allow_preview {
+                            transport.send(&preview_error(id, "capability_denied")).await?;
+                        } else if matches!(message, ClientMessage::CancelCompactionPreview {..}) {
+                            if let Some((original, job))=preview.take() {drop(job); transport.send(&preview_error(original,"preview_cancelled")).await?;}
+                            transport.send(&ServerMessage::CommandResult {request_id:id, operation:"cancel_compaction_preview".into(), changed:false}).await?;
+                        } else if preview.is_some() {
+                            transport.send(&preview_error(id, "session_busy")).await?;
+                        } else {
+                            let job = compact_preview_response(Arc::clone(attachment.core()), id.clone(), limits.max_frame_bytes);
+                            preview = Some((id, Box::pin(job)));
                         }
                     }
                     Some(message @ ClientMessage::GetUsage { .. }) => {
@@ -2293,6 +2325,12 @@ impl SessionDaemon {
                             .await?;
                     }
                 },
+                reply = async { preview.as_mut().expect("enabled when a preview exists").1.as_mut().await }, if preview.is_some() => {
+                    preview = None;
+                    if attachment.entry.stopped.load(Ordering::Acquire) || *replacement_receiver.borrow() {continue;}
+                    let response = reply;
+                    transport.send(&response).await?;
+                }
                 outgoing = event_rx.recv() => {
                     let Some(outgoing) = outgoing else {
                         break;
@@ -3072,13 +3110,54 @@ fn fit_session_list_to_frame(
     }
 }
 
+async fn compact_preview_response(
+    core: Arc<SessionCore>,
+    id: String,
+    max_bytes: usize,
+) -> ServerMessage {
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        core.preview_compaction(),
+    )
+    .await;
+    let (through_seq, evicted_turns, summary) = match result {
+        Ok(Ok(preview)) => preview,
+        Ok(Err(code)) => return preview_error(id, code),
+        Err(_) => return preview_error(id, "preview_timeout"),
+    };
+    if summary.len() > max_bytes {
+        return preview_error(id, "preview_too_large");
+    }
+    let reply = ServerMessage::CompactionPreview {
+        request_id: id.clone(),
+        through_seq,
+        evicted_turns,
+        summary,
+    };
+    if serde_json::to_vec(&reply).is_ok_and(|bytes| bytes.len() <= max_bytes) {
+        reply
+    } else {
+        preview_error(id, "preview_too_large")
+    }
+}
+
+fn preview_error(id: String, code: &str) -> ServerMessage {
+    ServerMessage::Error {
+        request_id: Some(id),
+        code: code.into(),
+        message: "No compaction was applied.".into(),
+    }
+}
+
 fn request_id(message: &ClientMessage) -> Option<String> {
     match message {
         ClientMessage::Prompt { request_id, .. } => Some(request_id.clone()),
         ClientMessage::Interrupt { request_id } => request_id.clone(),
         ClientMessage::StopSession { request_id } => Some(request_id.clone()),
         ClientMessage::ClearHistory { request_id } => Some(request_id.clone()),
-        ClientMessage::GetUsage { request_id } => Some(request_id.clone()),
+        ClientMessage::PreviewCompaction { request_id }
+        | ClientMessage::CancelCompactionPreview { request_id }
+        | ClientMessage::GetUsage { request_id } => Some(request_id.clone()),
         ClientMessage::ListSessions { request_id, .. } => Some(request_id.clone()),
         ClientMessage::SetConfig { request_id, .. } => request_id.clone(),
         ClientMessage::Attach { .. }
@@ -4474,6 +4553,64 @@ mod tests {
         client.send(ClientMessage::Detach).await.unwrap();
         serve.await.unwrap().unwrap();
         assert_eq!(core.current_model(), "model-b");
+    }
+
+    #[tokio::test]
+    async fn paired_clients_cannot_request_private_compaction_previews() {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let daemon = Arc::new(SessionDaemon::new(1,1,8,32));
+            daemon.create_session("preview".into(), test_core()).unwrap();
+            let (transport,mut client)=in_memory_transport_pair(8,"paired");
+            let caps = vec![ClientCapability::Observe, ClientCapability::Configure, ClientCapability::Prompt];
+            let allowed=caps.clone();
+            let server=tokio::spawn(async move {daemon.serve_client_with_capabilities(transport,&protocol_limits(),allowed).await});
+            client.send(ClientMessage::Attach{protocol_version:crate::session_protocol::PROTOCOL_VERSION,session_id:Some("preview".into()),ticket:None,client:terminal_client(),requested_capabilities:caps}).await.unwrap();
+            assert!(matches!(client.recv().await,Some(ServerMessage::AttachOk{compaction_preview:false,..})));
+            assert!(matches!(client.recv().await,Some(ServerMessage::Snapshot{..})));
+            client.send(ClientMessage::PreviewCompaction{request_id:"guess".into()}).await.unwrap();
+            assert!(matches!(client.recv().await,Some(ServerMessage::Error{code,..}) if code=="capability_denied"));
+            client.send(ClientMessage::Detach).await.unwrap();server.await.unwrap().unwrap();
+        }).await.expect("remote preview denial deadline");
+    }
+
+    #[tokio::test]
+    async fn blocked_compaction_preview_can_be_cancelled_on_the_same_connection() {
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            let daemon=Arc::new(SessionDaemon::new(1,1,16,32));
+            let core=test_core_with_provider(Box::new(BlockingProvider));
+            {
+                let mut session=core.session.lock().await;
+                session.set_history(vec![crate::providers::Message::user("earlier turn"), crate::providers::Message::user("recent turn")]);
+                session.set_compaction(Some(crate::compaction::CompactionPolicy{high_water:0.9,low_water:0.01,context_window:100,output_reservation:10,summary_model:None,summary_prompt:None}));
+            }
+            daemon.create_session("preview".into(),core.clone()).unwrap();
+            let (transport,mut client)=in_memory_transport_pair(16,"test");
+            let server=tokio::spawn(async move {daemon.serve_client(transport,&protocol_limits()).await});
+            client.send(ClientMessage::Attach{protocol_version:crate::session_protocol::PROTOCOL_VERSION,session_id:Some("preview".into()),ticket:None,client:terminal_client(),requested_capabilities:vec![ClientCapability::Observe,ClientCapability::Prompt,ClientCapability::Configure]}).await.unwrap();
+            assert!(matches!(client.recv().await,Some(ServerMessage::AttachOk{compaction_preview:true,..})));
+            assert!(matches!(client.recv().await,Some(ServerMessage::Snapshot{..})));
+            client.send(ClientMessage::PreviewCompaction{request_id:"preview-1".into()}).await.unwrap();
+            while !core.preview_is_active() {tokio::task::yield_now().await;}
+            // A speculative summary is single-flight, but other attachments may start a turn.
+            drop(core.begin_turn().expect("preview must not block other users"));
+            for expected in [crate::session_protocol::TurnStatus::Running, crate::session_protocol::TurnStatus::Idle] {
+                assert!(matches!(client.recv().await,Some(ServerMessage::Event{event:SessionEvent::TurnStatusChanged{status},..}) if status==expected));
+            }
+            client.send(ClientMessage::Ping).await.unwrap();
+            assert!(matches!(client.recv().await,Some(ServerMessage::Pong)));
+            client.send(ClientMessage::GetUsage{request_id:"usage".into()}).await.unwrap();
+            assert!(matches!(client.recv().await,Some(ServerMessage::Usage{..})));
+            client.send(ClientMessage::CancelCompactionPreview{request_id:"cancel-1".into()}).await.unwrap();
+            assert!(matches!(client.recv().await,Some(ServerMessage::Error{request_id:Some(id),code,..}) if id=="preview-1" && code=="preview_cancelled"));
+            assert!(matches!(client.recv().await,Some(ServerMessage::CommandResult{changed:false,..})));
+            assert!(!core.preview_is_active());
+            assert_eq!(core.session.lock().await.history().len(),2);
+            // Reacquire immediately after cancel. Detaching must also drop the new permit.
+            client.send(ClientMessage::PreviewCompaction{request_id:"preview-2".into()}).await.unwrap();
+            while !core.preview_is_active() {tokio::task::yield_now().await;}
+            client.send(ClientMessage::Detach).await.unwrap();server.await.unwrap().unwrap();
+            assert!(!core.preview_is_active());
+        }).await.expect("preview blocked the connection or leaked its permit");
     }
 
     #[tokio::test]

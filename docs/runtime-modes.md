@@ -52,6 +52,33 @@ Budget rows separate unused input space below the threshold from the remaining
 compaction buffer above it. Neither includes reserved output space. The existing status
 meter can include the reply and uses the effective input budget as its denominator.
 
+## Previewing compaction in the interactive TUI
+
+On a trusted local interactive connection, `/compact` requests **one** summary
+of the earlier complete turns selected by the configured compaction policy.
+It needs Observe, Prompt and Configure permission. The daemon advertises the
+option at attach. An older daemon can still serve the session without it.
+If compaction is disabled or no turns qualify, no summary request is sent.
+
+Use Up/Down to read the private draft. Press Esc or `q` to discard it, or to
+cancel a request in flight. Disconnect also cancels pending work. Other clients
+can still prompt. If the session changes, discard the preview and request a new
+one. Protocol clients must compare the private `compaction_preview.through_seq`
+with the last applied session event, both on receipt and after subsequent events.
+Never display a draft once a greater sequence was applied. Drop a draft on loss
+of synchronization or reattachment. This watermark is not an apply token.
+A completed provider response counts toward usage even if discarded. A
+cancel or timeout before the response may still incur provider charges. Daimonos
+cannot determine this usage without a response. Local cancellation cannot recall
+work already sent to the provider. The draft is not a transcript event,
+a saved archive, or an instruction to the model. An unsuccessful preview never
+inserts the automatic truncation marker. The next ordinary turn uses the same
+history it would have used without the preview.
+
+This command does not apply edits, create an undo point, or change the current
+automatic-compaction threshold. Those changes require the separate reviewed
+application protocol in proposed ADR-040. Named one-shot sessions are unchanged.
+
 ## One-shot sessions and the JSON result
 
 Three opt-in options change a one-shot `agent` run (ADR-036). A run without

@@ -81,6 +81,12 @@ pub enum ClientMessage {
     ClearHistory {
         request_id: String,
     },
+    PreviewCompaction {
+        request_id: String,
+    },
+    CancelCompactionPreview {
+        request_id: String,
+    },
     GetUsage {
         request_id: String,
     },
@@ -105,6 +111,8 @@ pub enum ClientMessage {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
     AttachOk {
+        #[serde(default, skip_serializing_if = "is_false")]
+        compaction_preview: bool,
         protocol_version: u16,
         session_id: String,
         granted_capabilities: Vec<ClientCapability>,
@@ -141,6 +149,14 @@ pub enum ServerMessage {
         next_cursor: Option<String>,
         #[serde(default, skip_serializing_if = "is_false")]
         incomplete: bool,
+    },
+    /// Private, read-only result. Never replay this frame or treat it as an apply token.
+    CompactionPreview {
+        request_id: String,
+        /// Discard the draft if last applied sequence is newer, now or at any later event.
+        through_seq: u64,
+        evicted_turns: usize,
+        summary: String,
     },
     Usage {
         request_id: String,
@@ -821,6 +837,12 @@ impl ProtocolLimits {
             ),
             ClientMessage::ClearHistory { request_id } => check(
                 "clear_history.request_id",
+                request_id,
+                self.max_identifier_bytes,
+            ),
+            ClientMessage::PreviewCompaction { request_id }
+            | ClientMessage::CancelCompactionPreview { request_id } => check(
+                "compaction_preview.request_id",
                 request_id,
                 self.max_identifier_bytes,
             ),

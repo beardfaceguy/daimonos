@@ -997,6 +997,7 @@ impl SessionPersistence {
 pub struct SessionCore {
     pub(crate) lifecycle: tokio::sync::Mutex<()>,
     mutation_active: AtomicBool,
+    preview_active: AtomicBool,
     pub(crate) session: tokio::sync::Mutex<AgentSession>,
     pub(crate) turn: TurnController,
     pub(crate) approvals: Arc<ApprovalBroker>,
@@ -1123,8 +1124,38 @@ impl SessionCore {
         Ok(changed)
     }
 
+    /// One speculative request per session, not a lock on prompts or edits. The
+    /// event watermark is conservative: unrelated updates may invalidate a draft.
+    pub(crate) async fn preview_compaction(&self) -> Result<(u64, usize, String), &'static str> {
+        let _permit =
+            SessionMutationPermit::acquire(&self.preview_active).map_err(|_| "session_busy")?;
+        let (seq, request) = {
+            let session = self.session.try_lock().map_err(|_| "session_busy")?;
+            if self.turn_is_active() || self.mutation_active.load(Ordering::Acquire) {
+                return Err("session_busy");
+            }
+            let seq = self.events.latest_sequence();
+            (
+                seq,
+                session
+                    .summary_request("manual_preview")
+                    .ok_or("nothing_to_compact")?,
+            )
+        };
+        let preview = request.preview().await.ok_or("summary_failed")?;
+        if self.turn_is_active() || self.events.latest_sequence() != seq {
+            return Err("preview_stale");
+        }
+        Ok((seq, preview.0, preview.1))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preview_is_active(&self) -> bool {
+        self.preview_active.load(Ordering::Acquire)
+    }
+
     pub async fn cumulative_usage(&self) -> SessionUsage {
-        let usage = self.session.lock().await.total_usage().clone();
+        let usage = self.session.lock().await.total_usage();
         SessionUsage {
             input: usage.input,
             output: usage.output,
@@ -1155,6 +1186,7 @@ impl SessionCore {
         let core = Self {
             lifecycle: tokio::sync::Mutex::new(()),
             mutation_active: AtomicBool::new(false),
+            preview_active: AtomicBool::new(false),
             session: tokio::sync::Mutex::new(session),
             turn: TurnController::default(),
             approvals,
