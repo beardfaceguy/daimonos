@@ -280,6 +280,7 @@ impl ViewState {
             SessionEvent::ContextUsageChanged { usage } => {
                 self.context_usage = Some(usage);
             }
+            SessionEvent::HistoryReplaced(snapshot) => self.apply_snapshot(*snapshot),
             SessionEvent::ConversationCleared => {
                 self.pending_approvals.clear();
                 self.ending_reason = None;

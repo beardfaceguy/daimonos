@@ -277,21 +277,72 @@ async fn run_event_loop(
                     continue;
                 }
                 if let Some(panel) = session.preview.as_mut() {
-                    match key.code {
-                        KeyCode::Esc | KeyCode::Char('q') => {
-                            let pending = panel.turns.is_none();
-                            session.preview = None;
-                            if pending {
+                    if let Some(editor) = panel.editor.as_mut() {
+                        match key.code {
+                            KeyCode::Esc => {
+                                session.preview = None;
                                 queue(
                                     session,
                                     SessionControllerCommand::CancelCompactionPreview,
                                     "cancel_compaction_preview",
                                 );
                             }
+                            KeyCode::Enter if key.modifiers.is_empty() => {
+                                if !editor.as_str().trim().is_empty() {
+                                    let summary = editor.as_str().to_owned();
+                                    let Some(draft_id) = panel.draft_id.clone() else {
+                                        session.preview = None;
+                                        notice(
+                                            session,
+                                            "Apply unavailable; request a new preview.",
+                                        );
+                                        continue;
+                                    };
+                                    if session
+                                        .try_send(SessionControllerCommand::ApplyCompaction {
+                                            draft_id,
+                                            summary,
+                                        })
+                                        .is_ok()
+                                    {
+                                        session.preview = None;
+                                    } else {
+                                        notice(session, "Apply unavailable; draft retained.");
+                                    }
+                                }
+                            }
+                            KeyCode::Up => {
+                                editor.move_up();
+                            }
+                            KeyCode::Down => {
+                                editor.move_down();
+                            }
+                            _ => {
+                                handle_composer_key(key, editor);
+                            }
                         }
-                        KeyCode::Down => panel.scroll = panel.scroll.saturating_add(1),
-                        KeyCode::Up => panel.scroll = panel.scroll.saturating_sub(1),
-                        _ => {}
+                    } else {
+                        match key.code {
+                            KeyCode::Esc | KeyCode::Char('q') => {
+                                let cancel = panel.turns.is_none() || panel.draft_id.is_some();
+                                session.preview = None;
+                                if cancel {
+                                    queue(
+                                        session,
+                                        SessionControllerCommand::CancelCompactionPreview,
+                                        "cancel_compaction_preview",
+                                    );
+                                }
+                            }
+                            KeyCode::Char('e') if panel.draft_id.is_some() => {
+                                let mut editor = Composer::default();
+                                editor.replace(panel.summary.clone());
+                                panel.editor = Some(editor);
+                            }
+                            KeyCode::Down => panel.scroll = panel.scroll.saturating_add(1),
+                            KeyCode::Up => panel.scroll = panel.scroll.saturating_sub(1),
+                            _ => {}
+                        }
                     }
                     draw_tui(terminal, composer, scroll, no_color, session, mode)?;
                     continue;
@@ -349,11 +400,14 @@ async fn run_event_loop(
                 }
             }
             Event::Paste(text) => {
-                if session.context_panel.is_some() || session.preview.is_some() {
+                if let Some(editor) = session.preview.as_mut().and_then(|p| p.editor.as_mut()) {
+                    editor.insert_str(&super::render::sanitize(&text));
+                } else if session.context_panel.is_some() || session.preview.is_some() {
                     continue;
+                } else {
+                    composer.insert_str(&text);
+                    history.reset_navigation();
                 }
-                composer.insert_str(&text);
-                history.reset_navigation();
             }
             Event::Resize(_, _)
             | Event::FocusGained

@@ -101,6 +101,7 @@ pub enum SessionClientOutcome {
     },
     CompactionPreview {
         request_id: String,
+        draft_id: Option<String>,
         through_seq: u64,
         evicted_turns: usize,
         summary: String,
@@ -450,11 +451,13 @@ impl<T: FrontendTransport> SessionClient<T> {
                 incomplete,
             }),
             ServerMessage::CompactionPreview {
+                draft_id,
                 request_id,
                 through_seq,
                 evicted_turns,
                 summary,
             } => Ok(SessionClientOutcome::CompactionPreview {
+                draft_id,
                 request_id,
                 through_seq,
                 evicted_turns,
@@ -555,6 +558,23 @@ impl<T: FrontendTransport> SessionClient<T> {
             })
             .await?;
         Ok(request_id)
+    }
+
+    pub async fn apply_compaction(
+        &mut self,
+        draft_id: String,
+        summary: String,
+    ) -> Result<String, SessionClientError> {
+        self.require(ClientCapability::Configure)?;
+        let id = self.next_request_id("apply");
+        self.transport
+            .send(ClientMessage::ApplyCompaction {
+                request_id: id.clone(),
+                draft_id,
+                summary,
+            })
+            .await?;
+        Ok(id)
     }
 
     pub async fn request_compaction_preview(

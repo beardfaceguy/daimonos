@@ -56,6 +56,10 @@ pub enum SessionControllerCommand {
     ClearHistory,
     PreviewCompaction,
     CancelCompactionPreview,
+    ApplyCompaction {
+        draft_id: String,
+        summary: String,
+    },
     GetUsage,
     ListSessions {
         cursor: Option<String>,
@@ -78,6 +82,7 @@ impl SessionControllerCommand {
             Self::ClearHistory => "clear_history",
             Self::PreviewCompaction => "preview_compaction",
             Self::CancelCompactionPreview => "cancel_compaction_preview",
+            Self::ApplyCompaction { .. } => "apply_compaction",
             Self::GetUsage => "get_usage",
             Self::ListSessions { .. } => "list_sessions",
             Self::Sync => "sync",
@@ -96,6 +101,7 @@ impl SessionControllerCommand {
                 | Self::SetConfig { .. }
                 | Self::StopSession
                 | Self::PreviewCompaction
+                | Self::ApplyCompaction { .. }
                 | Self::CancelCompactionPreview
                 | Self::ClearHistory
                 | Self::ListSessions { .. }
@@ -632,6 +638,10 @@ async fn handle_command<T: FrontendTransport>(
             SessionControllerCommand::ClearHistory => {
                 client.clear_history().await.map(|id| (Some(id), None))
             }
+            SessionControllerCommand::ApplyCompaction { draft_id, summary } => client
+                .apply_compaction(draft_id, summary)
+                .await
+                .map(|id| (Some(id), None)),
             SessionControllerCommand::PreviewCompaction => client
                 .request_compaction_preview(false)
                 .await

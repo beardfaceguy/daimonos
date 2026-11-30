@@ -29,7 +29,6 @@ impl std::fmt::Display for ApplyError {
 impl SessionStore {
     /// Store-side compare and swap for ADR-040. The daemon must hold mutation admission
     /// and supply its own complete live capture. Never accept a client-authored pre-image.
-    #[allow(dead_code)] // The authenticated interactive Apply handler is the next slice of #1629.
     pub(crate) fn apply_reviewed_compaction(
         &self,
         writer: &SessionWriter,
@@ -38,7 +37,7 @@ impl SessionStore {
         edited: &str,
         generation: u64,
         max_preview_bytes: usize,
-    ) -> Result<PersistedWrite, ApplyError> {
+    ) -> Result<(PersistedWrite, PersistedSession), ApplyError> {
         if original.session_id != writer.session_id
             || original.prefix.is_some()
             || original.version != SESSION_PERSIST_VERSION
@@ -166,13 +165,14 @@ impl SessionStore {
                 "archive insert did not write one row",
             )));
         }
-        let write = upsert_record(&tx, replacement, generation, max_preview_bytes)?;
+        replacement.generation = generation;
+        let write = upsert_record(&tx, &replacement, max_preview_bytes)?;
         #[cfg(all(test, unix))]
         tests::crash_child_at("before_commit");
         tx.commit().map_err(std::io::Error::other)?;
         #[cfg(all(test, unix))]
         tests::crash_child_at("after_commit");
-        Ok(write)
+        Ok((write, replacement))
     }
 }
 

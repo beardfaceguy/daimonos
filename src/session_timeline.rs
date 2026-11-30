@@ -121,7 +121,8 @@ impl TimelineReducer {
                 self.update_tool(&id, status, Some(output));
             }
             SessionEvent::ConversationCleared => self.clear(),
-            SessionEvent::ApprovalRequested { .. }
+            SessionEvent::HistoryReplaced(_)
+            | SessionEvent::ApprovalRequested { .. }
             | SessionEvent::ApprovalResolved { .. }
             | SessionEvent::ApprovalDeadlineChanged { .. }
             | SessionEvent::RuntimeOptionsChanged { .. }
