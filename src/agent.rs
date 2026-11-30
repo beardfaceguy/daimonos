@@ -199,6 +199,7 @@ pub fn is_batch_adoption(script_ops_max: usize) -> bool {
 #[derive(Default)]
 pub struct AgentConfig {
     pub system: Option<String>,
+    pub system_sections: crate::context_metrics::SystemSections,
     pub tools: Vec<ToolSchema>,
     pub opts: CompleteOpts,
     pub before_tool_call: Option<BeforeHook>,
@@ -349,6 +350,8 @@ pub struct AgentResult {
     /// in the turn, so only this one's `prompt_tokens()` reflects the
     /// actual window occupancy the compaction trigger needs (ADR-002).
     pub last_call_usage: Usage,
+    /// Content-free allocation for the final request only.
+    pub last_request: Option<Box<crate::context_metrics::ContextBreakdown>>,
     /// The final call failed as a classified context-window overflow; the
     /// reactive compaction path keys off this to compact and retry once.
     pub context_overflow: bool,
@@ -383,6 +386,7 @@ pub struct ConfigInvalid {
 
 pub fn accumulate_usage(acc: Usage, turn: Usage) -> Usage {
     Usage {
+        prompt_reported: acc.prompt_reported || turn.prompt_reported,
         input: acc.input + turn.input,
         output: acc.output + turn.output,
         // Aggregates carry the subtotal of provider-reported details. `None`
@@ -1072,6 +1076,7 @@ async fn run_inner(
                     usage: total_usage,
                     stop_reason: StopReason::EndTurn,
                     error_message: None,
+                    last_request: None,
                     last_call_usage: Usage::default(),
                     context_overflow: false,
                     evidence,
@@ -1258,6 +1263,16 @@ async fn run_inner(
         // via `take_controlled_observation`; the default provider returns
         // `None`, recorded as explicit-unavailable / 0. A required-audit write
         // failure ends the run before the next model request (fail-closed).
+        let composition = std::sync::OnceLock::new();
+        let measured = || composition.get_or_init(|| crate::context_metrics::measure_context(&ctx));
+        let prompt_tokens = resp.usage.reported_prompt_tokens();
+        let last_request = || {
+            Box::new(crate::context_metrics::ContextBreakdown::from_request(
+                measured(),
+                prompt_tokens,
+                config.system_sections,
+            ))
+        };
         if let Some(audit) = &config.audit {
             let obs = provider.take_controlled_observation();
             let wire = obs.as_ref().and_then(|o| o.wire);
@@ -1309,6 +1324,7 @@ async fn run_inner(
                     usage: total_usage,
                     stop_reason: StopReason::Aborted,
                     error_message: Some("audit_write_failed".to_string()),
+                    last_request: Some(last_request()),
                     last_call_usage: resp.usage,
                     context_overflow: false,
                     evidence,
@@ -1318,7 +1334,7 @@ async fn run_inner(
             }
         }
         if let Some(log_cfg) = &config.token_log {
-            let context_composition = crate::context_metrics::measure_context(&ctx);
+            let context_composition = measured();
             let response_tool_calls = resp
                 .content
                 .iter()
@@ -1333,7 +1349,7 @@ async fn run_inner(
                     ordinal,
                     stop_reason: &resp.stop_reason,
                     response_tool_calls,
-                    context: &context_composition,
+                    context: context_composition,
                     script_ops_total,
                     script_ops_max,
                 }),
@@ -1377,6 +1393,7 @@ async fn run_inner(
                         usage: total_usage,
                         stop_reason: StopReason::EndTurn,
                         error_message: None,
+                        last_request: Some(last_request()),
                         last_call_usage: resp.usage,
                         context_overflow: resp.context_overflow,
                         evidence,
@@ -1408,6 +1425,7 @@ async fn run_inner(
                         usage: total_usage,
                         stop_reason: StopReason::EndTurn,
                         error_message: Some(failure.reason.as_str().to_string()),
+                        last_request: Some(last_request()),
                         last_call_usage: resp.usage,
                         context_overflow: resp.context_overflow,
                         evidence,
@@ -1450,6 +1468,7 @@ async fn run_inner(
                             usage: total_usage,
                             stop_reason: StopReason::EndTurn,
                             error_message: Some(f.reason.as_str().to_string()),
+                            last_request: Some(last_request()),
                             last_call_usage: resp.usage,
                             context_overflow: resp.context_overflow,
                             evidence,
@@ -1609,6 +1628,7 @@ async fn run_inner(
                     usage: total_usage,
                     stop_reason: resp.stop_reason,
                     error_message: resp.error_message,
+                    last_request: Some(last_request()),
                     last_call_usage: resp.usage,
                     context_overflow: resp.context_overflow,
                     evidence,
@@ -2411,6 +2431,7 @@ async fn run_inner(
                             "{}: {detail}",
                             crate::worker_runtime::WORKER_UNAVAILABLE
                         )),
+                        last_request: Some(last_request()),
                         last_call_usage: resp.usage,
                         context_overflow: false,
                         evidence,
@@ -2425,6 +2446,7 @@ async fn run_inner(
                         usage: total_usage,
                         stop_reason: StopReason::Aborted,
                         error_message: Some(terminate_reason.to_string()),
+                        last_request: Some(last_request()),
                         last_call_usage: resp.usage,
                         context_overflow: false,
                         evidence,
@@ -2469,6 +2491,7 @@ async fn run_inner(
                                 usage: total_usage,
                                 stop_reason: StopReason::Aborted,
                                 error_message: Some(message),
+                                last_request: Some(last_request()),
                                 last_call_usage: resp.usage,
                                 context_overflow: false,
                                 evidence,
@@ -2561,6 +2584,8 @@ pub struct TurnResult {
     /// Usage from the turn's final provider request. Unlike `usage`, this is
     /// one context snapshot rather than the sum of every tool-loop request.
     pub last_call_usage: Usage,
+    /// Content-free allocation for the final request only.
+    pub last_request: Option<Box<crate::context_metrics::ContextBreakdown>>,
     pub stop_reason: StopReason,
     pub error_message: Option<String>,
     pub context_overflow: bool,
@@ -3008,6 +3033,7 @@ impl AgentSession {
         TurnResult {
             text,
             usage: result.usage,
+            last_request: result.last_request,
             last_call_usage: result.last_call_usage,
             stop_reason: result.stop_reason,
             error_message: result.error_message,
@@ -3188,6 +3214,21 @@ impl AgentSession {
             hook(&event);
         }
         Some(event)
+    }
+
+    /// Preview the configured prompt before the first provider request. No file or tool I/O.
+    pub(crate) fn estimated_context(&self) -> crate::context_metrics::ContextBreakdown {
+        let counts = crate::context_metrics::measure_parts(
+            self.config.system.as_deref(),
+            &self.messages,
+            &self.config.tools,
+            0,
+        );
+        crate::context_metrics::ContextBreakdown::from_request(
+            &counts,
+            None,
+            self.config.system_sections,
+        )
     }
 
     /// Full conversation history so far.
@@ -3466,10 +3507,7 @@ pub(crate) fn is_user_turn_message(message: &Message) -> bool {
         return false;
     }
     message.content.iter().any(|block| match block {
-        ContentBlock::Text(text) => {
-            !text.starts_with("[Summary of earlier conversation:")
-                && !text.starts_with("[Earlier conversation truncated")
-        }
+        ContentBlock::Text(text) => !compaction::is_summary_text(text),
         ContentBlock::Image { .. } => true,
         ContentBlock::ToolResult { .. }
         | ContentBlock::ToolCall { .. }
@@ -6335,6 +6373,7 @@ mod tests {
     #[test]
     fn token_log_line_has_expected_fields() {
         let usage = Usage {
+            prompt_reported: true,
             input: 120,
             output: 45,
             reasoning_output: Some(11),
@@ -7100,6 +7139,43 @@ mod tests {
                 .pop_front()
                 .unwrap_or_else(|| LlmResponse::error("ThinkingCaptureProvider exhausted"))
         }
+    }
+
+    #[tokio::test]
+    async fn last_request_breakdown_counts_cached_prompt_once_and_excludes_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut response = end_turn_resp_with_text("not part of the prompt");
+        response.usage.input = 7;
+        response.usage.cache_read = 11;
+        response.usage.cache_write = 5;
+        let provider = MockProvider::new(vec![max_tokens_text_resp(), response]);
+        let cfg = AgentConfig {
+            auto_continue_budget: Some(1),
+            ..Default::default()
+        };
+        let result = run(
+            &provider,
+            shared(session_in(dir.path())),
+            vec![Message::user("go")],
+            &cfg,
+        )
+        .await;
+        let snapshot = result.last_request.unwrap();
+        assert_eq!(snapshot.total(), 23);
+        assert!(snapshot.measured);
+        assert!(result.usage.prompt_tokens() > snapshot.total());
+        assert_eq!(snapshot.rows().map(|(_, n)| n).sum::<u64>(), 23);
+        assert!(
+            snapshot
+                .rows()
+                .any(|(label, n)| label == "Assistant messages" && n > 0),
+            "last request includes the first response"
+        );
+        assert_eq!(
+            snapshot.raw_bytes[3..5],
+            [0, 0],
+            "tools absent from the request cost nothing"
+        );
     }
 
     #[tokio::test]

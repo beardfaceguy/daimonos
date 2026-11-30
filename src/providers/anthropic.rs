@@ -176,7 +176,7 @@ impl AnthropicResponseBlock {
 #[derive(Deserialize, Default)]
 struct AnthropicUsage {
     #[serde(default)]
-    input_tokens: u64,
+    input_tokens: Option<u64>,
     #[serde(default)]
     output_tokens: u64,
     #[serde(default)]
@@ -224,12 +224,13 @@ fn pricing_for(model: &str) -> Pricing {
 
 fn map_usage(raw: AnthropicUsage, model: &str) -> Usage {
     let p = pricing_for(model);
-    let input_usd = raw.input_tokens as f64 / 1_000_000.0 * p.input;
+    let input_usd = raw.input_tokens.unwrap_or_default() as f64 / 1_000_000.0 * p.input;
     let output_usd = raw.output_tokens as f64 / 1_000_000.0 * p.output;
     let cache_read_usd = raw.cache_read_input_tokens as f64 / 1_000_000.0 * p.cache_read;
     let cache_write_usd = raw.cache_creation_input_tokens as f64 / 1_000_000.0 * p.cache_write;
     Usage {
-        input: raw.input_tokens,
+        prompt_reported: raw.input_tokens.is_some(),
+        input: raw.input_tokens.unwrap_or_default(),
         output: raw.output_tokens,
         reasoning_output: None,
         thinking_bytes: 0,
@@ -1059,7 +1060,7 @@ mod tests {
     #[test]
     fn map_usage_tokens_pass_through() {
         let raw = AnthropicUsage {
-            input_tokens: 1_000,
+            input_tokens: Some(1_000),
             output_tokens: 500,
             cache_read_input_tokens: 2_000,
             cache_creation_input_tokens: 100,
@@ -1080,7 +1081,7 @@ mod tests {
         // (ADR-002): prompt_tokens() = input + cache_read + cache_write =
         // the full window occupancy.
         let raw = AnthropicUsage {
-            input_tokens: 1_000,
+            input_tokens: Some(1_000),
             output_tokens: 500,
             cache_read_input_tokens: 2_000,
             cache_creation_input_tokens: 100,
@@ -1521,7 +1522,7 @@ mod tests {
     fn map_usage_opus_cost_computation() {
         // Opus 4.8: input $5/M, output $25/M, cache_read $0.5/M, cache_write $6.25/M
         let raw = AnthropicUsage {
-            input_tokens: 1_000_000,
+            input_tokens: Some(1_000_000),
             output_tokens: 1_000_000,
             cache_read_input_tokens: 1_000_000,
             cache_creation_input_tokens: 1_000_000,
@@ -1538,7 +1539,7 @@ mod tests {
     fn map_usage_sonnet_cost_computation() {
         // Sonnet 4.6: input $3/M, output $15/M
         let raw = AnthropicUsage {
-            input_tokens: 1_000_000,
+            input_tokens: Some(1_000_000),
             output_tokens: 1_000_000,
             cache_read_input_tokens: 0,
             cache_creation_input_tokens: 0,
@@ -1551,7 +1552,7 @@ mod tests {
     #[test]
     fn map_usage_haiku_cost_computation() {
         let raw = AnthropicUsage {
-            input_tokens: 1_000_000,
+            input_tokens: Some(1_000_000),
             output_tokens: 1_000_000,
             cache_read_input_tokens: 0,
             cache_creation_input_tokens: 0,
