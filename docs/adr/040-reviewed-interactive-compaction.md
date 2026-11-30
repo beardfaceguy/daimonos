@@ -1,6 +1,6 @@
 # ADR-040: Replace interactive history only after reviewing a draft
 
-- **Status:** Proposed. The private preview and storage transaction have implementation slices. Interactive Apply and Undo are not available.
+- **Status:** Proposed. The private preview and storage transaction have implementation slices. The local interactive editor can explicitly apply a complete draft. Undo is not available.
 - **Date:** 2026-11-28
 - **Deciders:** Repository maintainer. The owner confirmed the threshold, retention, undo, and instruction-source policies in [Vikunja #1629](https://vikunja.wint3rmute.com/tasks/1629).
 - **Spec:** #1629. Related: [read-only context breakdown, #1567](https://vikunja.wint3rmute.com/tasks/1567).

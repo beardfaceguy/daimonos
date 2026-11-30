@@ -1,4 +1,6 @@
 import json
+
+import pytest
 import os
 import pty
 import select
@@ -356,19 +358,40 @@ def test_interactive_context_panel_reads_last_request_without_calling_provider(d
         provider.close()
 
 
-def test_manual_compaction_preview_discard_preserves_next_request(daimonos_binary, tmp_path):
+@pytest.mark.parametrize("apply", [False, True], ids=["discard", "apply"])
+def test_manual_compaction_preview_discard_or_apply_next_request(daimonos_binary, tmp_path, apply):
     import re
     import termios
     from test_agent_oneshot_sessions import FakeProvider, Harness, text_reply
     from test_agent_env_precedence import stop_session_daemons
 
-    provider = FakeProvider([text_reply(s) for s in ("first-reply", "second-reply", "private-draft", "last-reply")])
+    replies = ["first-reply", "second-reply", "private-draft"]
+    if apply:
+        replies.extend(["other attachment draft", "after failed write draft"])
+    provider = FakeProvider([text_reply(s) for s in [*replies, "last-reply"]])
     harness = Harness(daimonos_binary, tmp_path, provider.port)
     sock = tmp_path / "preview.sock"
     harness.config.write_text(f'[session]\nsocket_path="{sock}"\n[analytics]\nenabled=false\n')
     harness.agent_env.write_text(harness.agent_env.read_text().replace("COMPACTION=off", "COMPACTION=on") +
                                 "DAIMONOS_AGENT_CONTEXT_WINDOW=100000\nDAIMONOS_AGENT_OUTPUT_RESERVATION=10\n"
                                 "DAIMONOS_AGENT_COMPACTION_HIGH_WATER=0.9\nDAIMONOS_AGENT_COMPACTION_LOW_WATER=0.00001\n")
+    # A second local attachment gets its own draft and must observe a canonical
+    # snapshot after Apply, not a private draft or an unknown v3 event variant.
+    peer = None
+    wire = None
+    def send(frame):
+        wire.write((json.dumps(frame) + "\n").encode())
+    def receive(kind, **fields):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            line = wire.readline()
+            assert line, ("peer disconnected", kind)
+            frame = json.loads(line)
+            if frame["type"] == kind and all(frame.get(k) == v for k, v in fields.items()):
+                return frame
+        raise AssertionError(f"no {kind} frame")
+    instructions = harness.workspace / "agent-instructions.md"
+    instructions.write_text("original launch rules")
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (32, 100))
     proc = subprocess.Popen(harness.command("--interactive", "--no-color"), env=harness.environment(),
@@ -395,23 +418,89 @@ def test_manual_compaction_preview_discard_preserves_next_request(daimonos_binar
         for prompt, reply in [(b"alpha", b"first-reply"), (b"bravo", b"second-reply"), (b"/compact", b"private-draft")]:
             os.write(master, prompt + b"\r")
             wait_for(reply)
-        os.write(master, b"qcharlie\r")
+        if apply:
+            import sqlite3
+            database=next(harness.home.rglob("sessions.sqlite3"))
+            with sqlite3.connect(database.as_uri()+"?mode=ro",uri=True) as db:
+                session_id, = db.execute("SELECT session_id FROM sessions").fetchone()
+            peer=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+            peer.settimeout(5)
+            peer.connect(str(sock))
+            wire=peer.makefile("rwb",buffering=0)
+            send({"type":"attach","protocol_version":3,"session_id":session_id,"ticket":None,"client":{"id":"second","kind":"terminal","label":"test"},"requested_capabilities":["observe","prompt","configure"]})
+            receive("attach_ok")
+            before = receive("snapshot")["seq"]
+            send({"type":"preview_compaction","request_id":"second-preview"})
+            own=receive("compaction_preview",request_id="second-preview")["draft_id"]
+            send({"type":"apply_compaction","request_id":"forged","draft_id":"not-this-attachment","summary":"wrong"})
+            receive("error",request_id="forged",code="preview_stale")
+            # Simulate an I/O failure after archive insertion, before replacement.
+            # The TUI still owns an independent live draft when the failed request ends.
+            with sqlite3.connect(database) as db:
+                db.execute("CREATE TRIGGER reject_apply BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT,'test write failure'); END")
+            send({"type":"apply_compaction","request_id":"broken","draft_id":own,"summary":"not committed"})
+            receive("error",request_id="broken",code="archive_write_failed")
+            with sqlite3.connect(database) as db:
+                assert db.execute("SELECT count(*) FROM sqlite_master WHERE name='compaction_archives'").fetchone()[0]==0
+                saved=json.loads(db.execute("SELECT payload FROM sessions").fetchone()[0])
+                assert "alpha" in json.dumps(saved["messages"]) and "not committed" not in json.dumps(saved)
+                db.execute("DROP TRIGGER reject_apply")
+            send({"type":"preview_compaction","request_id":"retry-preview"})
+            own=receive("compaction_preview",request_id="retry-preview")["draft_id"]
+            instructions.write_text("refreshed launch rules")
+            os.write(master, b"e" + b"\x7f" * len("private-draft") + b"approved edit\r")
+            # The TUI redraws changed cells, not a complete line. Observe the public
+            # durability boundary before sending the next ordinary prompt.
+            deadline=time.monotonic()+8
+            while time.monotonic()<deadline:
+                database=next(harness.home.rglob("sessions.sqlite3"),None)
+                if database:
+                    with sqlite3.connect(database.as_uri()+"?mode=ro",uri=True) as db:
+                        row=db.execute("SELECT payload FROM sessions").fetchone()
+                        if row and "approved edit" in row[0].decode():
+                            assert db.execute("SELECT count(*) FROM compaction_archives").fetchone()[0]==1
+                            break
+                time.sleep(0.025)
+            else:
+                raise AssertionError("edited summary was not committed")
+            snapshot=receive("snapshot")["state"]
+            assert "approved edit" in json.dumps(snapshot["timeline"])
+            assert "alpha" not in json.dumps(snapshot["timeline"])
+            # A client resuming from the pre-apply watermark needs a full v3 snapshot.
+            # Do not satisfy a stale cursor with the old event stream or an empty replay.
+            send({"type":"sync_request","last_seen_seq":before})
+            repaired=receive("snapshot")["state"]
+            assert repaired["timeline"] == snapshot["timeline"]
+            send({"type":"apply_compaction","request_id":"stale","draft_id":own,"summary":"must not replace"})
+            receive("error",request_id="stale",code="preview_stale")
+        else:
+            os.write(master, b"q")
+        os.write(master, b"charlie\r")
         wait_for(b"last-reply")
         os.write(master, b"/quit\r")
         assert proc.wait(timeout=5) == 0
-        assert len(provider.requests) == 4
+        assert len(provider.requests) == len(replies) + 1
         summary_request = provider.requests[2]
         assert not summary_request.get("tools")
         assert "alpha" in summary_request["messages"][-1]["content"]
         original = provider.requests[1]["messages"]
-        following = provider.requests[3]["messages"]
-        assert following[:-2] == original
+        following = provider.requests[-1]["messages"]
+        if apply:
+            assert "refreshed launch rules" in following[0]["content"]
+            assert "original launch rules" not in following[0]["content"]
+            assert [m["content"] for m in following[1:-2]] == ["[Summary of earlier conversation: approved edit]", "bravo"]
+        else:
+            assert following[:-2] == original
         assert [m["content"] for m in following[-2:]] == ["second-reply", "charlie"]
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
         os.close(master)
+        if wire is not None:
+            wire.close()
+        if peer is not None:
+            peer.close()
         stop_session_daemons(sock)
         provider.close()
 

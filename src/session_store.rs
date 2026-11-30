@@ -684,7 +684,9 @@ impl SessionStore {
                 stored_generation: stored_generation.unwrap_or_default(),
             });
         }
-        let write = upsert_record(&transaction, record, generation, max_preview_bytes)?;
+        let mut record = record;
+        record.generation = generation;
+        let write = upsert_record(&transaction, &record, max_preview_bytes)?;
         transaction.commit().map_err(std::io::Error::other)?;
         Ok(SessionWriteOutcome::Saved(write))
     }
@@ -1044,11 +1046,9 @@ fn writer_epoch(tx: &rusqlite::Transaction<'_>, id: &str) -> std::io::Result<Opt
 
 fn upsert_record(
     transaction: &rusqlite::Transaction<'_>,
-    mut record: PersistedSession,
-    generation: u64,
+    record: &PersistedSession,
     max_preview_bytes: usize,
 ) -> std::io::Result<PersistedWrite> {
-    record.generation = generation;
     let payload = serde_json::to_vec(&record).map_err(std::io::Error::other)?;
     let updated_at = std::time::SystemTime::now();
     let updated_at_unix_ns = system_time_unix_ns(updated_at);
@@ -1088,10 +1088,10 @@ fn upsert_record(
     }
     Ok(PersistedWrite {
         summary: SessionSummary {
-            id: record.session_id,
-            model: record.model,
+            id: record.session_id.clone(),
+            model: record.model.clone(),
             message_count: record.messages.len(),
-            cwd: record.cwd,
+            cwd: record.cwd.clone(),
             updated_at: Some(updated_at),
             first_user_line: preview,
         },

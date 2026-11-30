@@ -1708,10 +1708,11 @@ impl SessionDaemon {
         let mut replacement_receiver = attachment.replacement_receiver.clone();
         let mut replacement_open = true;
         let mut listing_snapshot = None;
+        let mut reviewed: Option<DraftGrant> = None;
         // Drop in-flight provider work when the requesting attachment disappears.
         let mut preview: Option<(
             String,
-            futures_util::future::BoxFuture<'static, ServerMessage>,
+            futures_util::future::BoxFuture<'static, PreviewReply>,
         )> = None;
         loop {
             tokio::select! {
@@ -1726,7 +1727,7 @@ impl SessionDaemon {
                             ) {
                                 continue;
                             }
-                            transport.send(&outgoing).await?;
+                            send_session_outgoing(&transport,outgoing,limits.max_frame_bytes).await?;
                         }
                         transport
                             .send(&ServerMessage::Revoked {
@@ -1972,6 +1973,10 @@ impl SessionDaemon {
                             }
                         }
                     }
+                    Some(message @ ClientMessage::ApplyCompaction { .. }) => {
+                        let reply=attachment.apply_review_command(message, limits, allow_preview, &mut reviewed,self.max_snapshot_entries).await;
+                        transport.send(&reply).await?;
+                    }
                     Some(message @ (ClientMessage::PreviewCompaction { .. } | ClientMessage::CancelCompactionPreview { .. })) => {
                         if let Err(error) = limits.validate_client_message(&message) {
                             transport.send(&ServerMessage::Error {request_id:None, code:"invalid_message".into(),message:error.to_string()}).await?;
@@ -1981,11 +1986,13 @@ impl SessionDaemon {
                         if !allow_preview {
                             transport.send(&preview_error(id, "capability_denied")).await?;
                         } else if matches!(message, ClientMessage::CancelCompactionPreview {..}) {
+                            reviewed=None;
                             if let Some((original, job))=preview.take() {drop(job); transport.send(&preview_error(original,"preview_cancelled")).await?;}
                             transport.send(&ServerMessage::CommandResult {request_id:id, operation:"cancel_compaction_preview".into(), changed:false}).await?;
                         } else if preview.is_some() {
                             transport.send(&preview_error(id, "session_busy")).await?;
                         } else {
+                            reviewed=None;
                             let job = compact_preview_response(Arc::clone(attachment.core()), id.clone(), limits.max_frame_bytes);
                             preview = Some((id, Box::pin(job)));
                         }
@@ -2328,7 +2335,7 @@ impl SessionDaemon {
                 reply = async { preview.as_mut().expect("enabled when a preview exists").1.as_mut().await }, if preview.is_some() => {
                     preview = None;
                     if attachment.entry.stopped.load(Ordering::Acquire) || *replacement_receiver.borrow() {continue;}
-                    let response = reply;
+                    let (response,draft)=reply;reviewed=draft;
                     transport.send(&response).await?;
                 }
                 outgoing = event_rx.recv() => {
@@ -2354,7 +2361,7 @@ impl SessionDaemon {
                     ) {
                         continue;
                     }
-                    transport.send(&outgoing).await?;
+                    send_session_outgoing(&transport,outgoing,limits.max_frame_bytes).await?;
                     if attachment.entry.stopped.load(Ordering::Acquire) {
                         transport
                             .send(&ServerMessage::Revoked {
@@ -2376,7 +2383,7 @@ impl SessionDaemon {
                             ) {
                                 continue;
                             }
-                            transport.send(&outgoing).await?;
+                            send_session_outgoing(&transport,outgoing,limits.max_frame_bytes).await?;
                         }
                         transport
                             .send(&ServerMessage::Revoked {
@@ -2844,6 +2851,11 @@ impl SnapshotState {
 
     fn apply(&mut self, seq: u64, event: SessionEvent) {
         self.snapshot.seq = seq;
+        if let SessionEvent::HistoryReplaced(snapshot) = event {
+            *self = Self::from_snapshot(*snapshot, self.max_entries);
+            self.snapshot.seq = seq;
+            return;
+        }
         self.timeline.apply(event.clone());
         match event {
             SessionEvent::UserMessage { .. }
@@ -2892,6 +2904,7 @@ impl SnapshotState {
             SessionEvent::ContextUsageChanged { usage } => {
                 self.snapshot.context_usage = Some(usage);
             }
+            SessionEvent::HistoryReplaced(_) => unreachable!("snapshot barrier handled above"),
             SessionEvent::ConversationCleared => {
                 self.snapshot.pending_approvals.clear();
             }
@@ -3110,34 +3123,63 @@ fn fit_session_list_to_frame(
     }
 }
 
+async fn send_session_outgoing(
+    transport: &impl ClientTransport,
+    outgoing: ServerMessage,
+    max_frame_bytes: usize,
+) -> Result<(), TransportError> {
+    if let ServerMessage::Event {
+        seq,
+        event: SessionEvent::HistoryReplaced(snapshot),
+    } = outgoing
+    {
+        let mut state = *snapshot;
+        state.seq = seq;
+        let state = fit_snapshot_to_frame(state, max_frame_bytes)
+            .map_err(|e| TransportError::Io(std::io::Error::other(e)))?;
+        transport
+            .send(&ServerMessage::Snapshot { seq, state })
+            .await
+    } else {
+        transport.send(&outgoing).await
+    }
+}
+
+type DraftGrant = (String, crate::session_core::ReviewBase);
+type PreviewReply = (ServerMessage, Option<DraftGrant>);
+
 async fn compact_preview_response(
     core: Arc<SessionCore>,
     id: String,
     max_bytes: usize,
-) -> ServerMessage {
+) -> PreviewReply {
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(120),
         core.preview_compaction(),
     )
     .await;
-    let (through_seq, evicted_turns, summary) = match result {
+    let (base, evicted_turns, summary) = match result {
         Ok(Ok(preview)) => preview,
-        Ok(Err(code)) => return preview_error(id, code),
-        Err(_) => return preview_error(id, "preview_timeout"),
+        Ok(Err(code)) => return (preview_error(id, code), None),
+        Err(_) => return (preview_error(id, "preview_timeout"), None),
     };
     if summary.len() > max_bytes {
-        return preview_error(id, "preview_too_large");
+        return (preview_error(id, "preview_too_large"), None);
     }
+    let token = core
+        .can_apply_compaction()
+        .then(|| uuid::Uuid::new_v4().to_string());
     let reply = ServerMessage::CompactionPreview {
         request_id: id.clone(),
-        through_seq,
+        through_seq: base.seq,
+        draft_id: token.clone(),
         evicted_turns,
         summary,
     };
     if serde_json::to_vec(&reply).is_ok_and(|bytes| bytes.len() <= max_bytes) {
-        reply
+        (reply, token.map(|t| (t, base)))
     } else {
-        preview_error(id, "preview_too_large")
+        (preview_error(id, "preview_too_large"), None)
     }
 }
 
@@ -3155,7 +3197,8 @@ fn request_id(message: &ClientMessage) -> Option<String> {
         ClientMessage::Interrupt { request_id } => request_id.clone(),
         ClientMessage::StopSession { request_id } => Some(request_id.clone()),
         ClientMessage::ClearHistory { request_id } => Some(request_id.clone()),
-        ClientMessage::PreviewCompaction { request_id }
+        ClientMessage::ApplyCompaction { request_id, .. }
+        | ClientMessage::PreviewCompaction { request_id }
         | ClientMessage::CancelCompactionPreview { request_id }
         | ClientMessage::GetUsage { request_id } => Some(request_id.clone()),
         ClientMessage::ListSessions { request_id, .. } => Some(request_id.clone()),
@@ -3220,6 +3263,72 @@ pub struct AttachedSession {
 }
 
 impl AttachedSession {
+    async fn apply_review_command(
+        &self,
+        message: ClientMessage,
+        limits: &ProtocolLimits,
+        allowed: bool,
+        reviewed: &mut Option<DraftGrant>,
+        max_entries: usize,
+    ) -> ServerMessage {
+        if limits.validate_client_message(&message).is_err() {
+            let correlation =
+                request_id(&message).filter(|s| s.len() <= limits.max_identifier_bytes);
+            return ServerMessage::Error {
+                request_id: correlation,
+                code: "invalid_message".into(),
+                message: "Compaction request exceeds protocol limits.".into(),
+            };
+        }
+        let ClientMessage::ApplyCompaction {
+            request_id: id,
+            draft_id,
+            summary,
+        } = message
+        else {
+            unreachable!()
+        };
+        if !allowed {
+            return preview_error(id, "capability_denied");
+        }
+        if reviewed
+            .as_ref()
+            .is_none_or(|(token, _)| token != &draft_id)
+        {
+            return preview_error(id, "preview_stale");
+        }
+        let (_, base) = reviewed.take().unwrap();
+        let admission = self.entry.admission.clone().lock_owned().await;
+        if self.entry.stopped.load(Ordering::Acquire) || *self.replacement_receiver.borrow() {
+            return preview_error(id, "session_unavailable");
+        }
+        let core = self.core().clone();
+        // Do not cancel the disk-to-memory commit if the requester disconnects.
+        match tokio::spawn(async move {
+            let _admission = admission;
+            core.apply_review(base, summary, max_entries).await
+        })
+        .await
+        {
+            Ok(Ok(())) => ServerMessage::CommandResult {
+                request_id: id,
+                operation: "apply_compaction".into(),
+                changed: true,
+            },
+            Ok(Err("applied_snapshot_error")) => ServerMessage::Error {
+                request_id: Some(id),
+                code: "applied_snapshot_error".into(),
+                message: "History was saved. Reconnect to refresh the snapshot.".into(),
+            },
+            Ok(Err(code)) => preview_error(id, code),
+            Err(_) => ServerMessage::Error {
+                request_id: Some(id),
+                code: "apply_outcome_unknown".into(),
+                message: "Reconnect to check the saved session.".into(),
+            },
+        }
+    }
+
     pub fn core(&self) -> &Arc<SessionCore> {
         &self.entry.core
     }
@@ -4567,6 +4676,8 @@ mod tests {
             client.send(ClientMessage::Attach{protocol_version:crate::session_protocol::PROTOCOL_VERSION,session_id:Some("preview".into()),ticket:None,client:terminal_client(),requested_capabilities:caps}).await.unwrap();
             assert!(matches!(client.recv().await,Some(ServerMessage::AttachOk{compaction_preview:false,..})));
             assert!(matches!(client.recv().await,Some(ServerMessage::Snapshot{..})));
+            client.send(ClientMessage::ApplyCompaction{request_id:"apply".into(),draft_id:"any".into(),summary:"forbidden".into()}).await.unwrap();
+            assert!(matches!(client.recv().await,Some(ServerMessage::Error{request_id:Some(id),code,..}) if id=="apply" && code=="capability_denied"));
             client.send(ClientMessage::PreviewCompaction{request_id:"guess".into()}).await.unwrap();
             assert!(matches!(client.recv().await,Some(ServerMessage::Error{code,..}) if code=="capability_denied"));
             client.send(ClientMessage::Detach).await.unwrap();server.await.unwrap().unwrap();
