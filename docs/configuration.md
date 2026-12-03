@@ -1075,26 +1075,47 @@ unbounded; every realistic schema stays far below the limit. Context: ADR-030.
 These limits apply to transport-independent agent sessions shared by ACP,
 the local TUI/UDS client, and future remote clients.
 
+#### Keys you are most likely to set
+
+Everything below this table is bounded already and rarely needs touching;
+reach for it when you are diagnosing a specific limit.
+
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `socket_path` | workspace-derived | Optional local Unix socket override; by default a stable canonical-workspace hash allows distinct projects to run simultaneously. |
-| `max_active_tool_calls` | `16` | Maximum in-flight tool calls tracked by one session. Must be greater than zero. |
+| `session_catalog_path` | beside daemon database | Optional shared SQLite metadata catalog path. |
 | `max_sessions` | `64` | Maximum live sessions retained by one interactive session daemon. Must be greater than zero. |
 | `max_clients_per_session` | `4` | Maximum clients simultaneously attached to one session. Must be greater than zero. |
-| `event_queue_capacity` | `256` | Maximum canonical events queued per attached client. Must be greater than zero. |
-| `snapshot_entries` | `2000` | Maximum transcript entries and tool calls retained independently in a full attach snapshot. Must be greater than zero. |
-| `replay_events` | `512` | Maximum canonical session events retained for reconnect delta replay. |
 | `approval_timeout_secs` | `30` | Maximum seconds a daemon approval may wait before it is denied safely. |
-| `max_tool_event_output_bytes` | `65536` | Maximum UTF-8 bytes retained from one tool result in canonical events; range: 32 through one eighth of `max_frame_bytes`. |
-| `accept_error_backoff_ms` | `100` | Delay before retrying a recoverable local Unix listener accept failure. |
 | `idle_retention_secs` | `300` | Seconds before unloading a detached idle core while preserving its durable record for reattach; `0` keeps cores resident. |
+| `remote_max_connections` | `4` | Global concurrent remote WebSocket limit. |
+| `max_prompt_bytes` | `131072` | Maximum UTF-8 bytes in one prompt; its worst-case JSON-escaped event must fit within `max_frame_bytes`. |
+
+#### Attach snapshots and event replay
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `max_active_tool_calls` | `16` | Maximum in-flight tool calls tracked by one session. Must be greater than zero. |
+| `event_queue_capacity` | `256` | Maximum canonical events queued per attached client. Must be greater than zero. |
+| `timeline_entries` | `4000` | Maximum ordered timeline entries retained in a full attach snapshot; transcript entries and tool calls share the one budget. Must be greater than zero. Accepted as `snapshot_entries` for compatibility. |
+| `replay_events` | `512` | Maximum canonical session events retained for reconnect delta replay. |
+| `max_tool_event_output_bytes` | `65536` | Maximum UTF-8 bytes retained from one tool result in canonical events; range: 32 through one eighth of `max_frame_bytes`. |
+
+#### Session listing
+
+| Setting | Default | Description |
+|---------|---------|-------------|
 | `session_list_page_size` | `50` | Maximum entries returned by one daemon session-list page. |
 | `session_list_preview_bytes` | `256` | Maximum UTF-8 bytes retained in each local session-list preview. |
 | `session_list_cursor_bytes` | `128` | Maximum accepted opaque daemon session-list cursor size. |
 | `session_list_snapshot_entries` | `1000` | Maximum rows retained in one connection-bound listing snapshot. |
 | `session_list_snapshot_global_capacity` | `256` | Maximum live listing snapshots per trust domain across all connections; the oldest same-domain snapshot is invalidated first. |
 | `session_list_snapshot_ttl_secs` | `60` | Lifetime of one connection-bound listing snapshot. |
-| `session_catalog_path` | beside daemon database | Optional shared SQLite metadata catalog path. |
+
+#### Metadata catalog and payload persistence
+
+| Setting | Default | Description |
+|---------|---------|-------------|
 | `session_catalog_busy_timeout_ms` | `5000` | SQLite writer wait under multiprocess contention. |
 | `session_store_busy_timeout_ms` | `5000` | SQLite writer wait for canonical session payload operations. |
 | `session_archive_max_bytes` | `67108864` | Maximum bytes accepted from one imported session archive. |
@@ -1112,6 +1133,12 @@ the local TUI/UDS client, and future remote clients.
 | `persistence_retry_max_backoff_ms` | `1000` | Maximum exponential payload-save retry delay. The serialized gate is held for every configured delay plus each blocking write attempt. |
 | `persistence_eviction_extension_secs` | `300` | Maximum extra idle retention granted to dirty/degraded sessions before forced eviction. |
 | `persistence_final_save_timeout_secs` | `5` | Maximum wait for one retention or shutdown final-save pass. |
+
+#### Daemon startup, reconnect and shutdown
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `accept_error_backoff_ms` | `100` | Delay before retrying a recoverable local Unix listener accept failure. |
 | `shutdown_grace_secs` | `5` | Maximum wait for daemon-owned prompt and client tasks during shutdown. |
 | `client_command_timeout_secs` | `10` | Maximum wait for a local frontend to receive a daemon command result. |
 | `bootstrap_timeout_secs` | `15` | Maximum wait for an automatically started session daemon to accept connections. |
@@ -1121,19 +1148,27 @@ the local TUI/UDS client, and future remote clients.
 | `reconnect_max_backoff_ms` | `1000` | Maximum exponential reconnect delay. |
 | `switch_attach_retry_attempts` | `3` | Candidate attach attempts when rapidly switching back to a session whose prior connection may still be tearing down. |
 | `switch_attach_retry_backoff_ms` | `50` | Delay between transient client-limit switch retries. |
+
+#### Remote access
+
+| Setting | Default | Description |
+|---------|---------|-------------|
 | `remote_pairing_ttl_secs` | `300` | Lifetime of one single-use remote pairing claim. |
 | `remote_pairing_wait_secs` | `300` | Maximum wait for local approval of a pairing request. |
 | `remote_auth_timeout_secs` | `10` | Maximum time for the first remote authentication frame. |
 | `remote_heartbeat_interval_secs` | `30` | Idle interval before sending a WebSocket ping. |
 | `remote_heartbeat_timeout_secs` | `10` | Maximum wait for activity after a heartbeat ping. |
 | `remote_max_messages_per_second` | `30` | Per-connection WebSocket text/control-frame rate limit. |
-| `remote_max_connections` | `4` | Global concurrent remote WebSocket limit. |
 | `remote_admission_attempts_per_minute` | `6` | WebSocket upgrade limit per source IP. |
 | `remote_max_unauthenticated_per_ip` | `2` | Concurrent pre-authentication sockets allowed per source IP. |
 | `remote_max_admission_peers` | `4096` | Maximum source addresses retained by remote admission accounting. |
 | `remote_max_paired_devices` | `64` | Maximum paired devices retained during one daemon lifetime. Re-pairing replaces that device's previous ticket. |
+
+#### Protocol and size limits
+
+| Setting | Default | Description |
+|---------|---------|-------------|
 | `max_frame_bytes` | `1048576` | Maximum newline-delimited JSON frame size. |
-| `max_prompt_bytes` | `131072` | Maximum UTF-8 bytes in one prompt; its worst-case JSON-escaped event must fit within `max_frame_bytes`. |
 | `max_label_bytes` | `256` | Maximum UTF-8 bytes in a client label. |
 | `max_identifier_bytes` | `128` | Maximum UTF-8 bytes in session, client, request, approval, and option identifiers. |
 | `max_ticket_bytes` | `1024` | Maximum authentication ticket bytes. |
@@ -1168,67 +1203,14 @@ immediately before disconnect may need verification.
 
 ```toml
 [session]
+# Every key is optional and has a default; set only what you are changing.
+# Copying a full list of defaults pins today's values against future releases.
+max_sessions = 64            # live sessions retained by one daemon
+max_clients_per_session = 4  # clients attached to one session
+approval_timeout_secs = 30   # before an unresolved approval is denied
+idle_retention_secs = 300    # 0 keeps detached cores resident
 # socket_path = "~/.daimonos/custom-session.sock"
-max_active_tool_calls = 16
-max_sessions = 64
-max_clients_per_session = 4
-event_queue_capacity = 256
-snapshot_entries = 2000
-replay_events = 512
-approval_timeout_secs = 30
-max_tool_event_output_bytes = 65536
-accept_error_backoff_ms = 100
-idle_retention_secs = 0
-session_list_page_size = 50
-session_list_preview_bytes = 256
-session_list_cursor_bytes = 128
-session_list_snapshot_entries = 1000
-session_list_snapshot_global_capacity = 256
-session_list_snapshot_ttl_secs = 60
-session_catalog_busy_timeout_ms = 5000
-session_store_busy_timeout_ms = 5000
-session_archive_max_bytes = 67108864
-session_catalog_pending_entries = 1024
-session_catalog_write_batch = 64
-session_catalog_query_timeout_ms = 6000
-session_catalog_query_concurrency = 2
-session_catalog_fallback_entries = 256
-session_catalog_reconcile_entries = 128
-session_catalog_reconcile_interval_ms = 100
-session_catalog_full_rescan_secs = 60
-session_catalog_tombstone_retention_secs = 300
-persistence_retry_attempts = 3
-persistence_retry_initial_backoff_ms = 50
-persistence_retry_max_backoff_ms = 1000
-persistence_eviction_extension_secs = 300
-persistence_final_save_timeout_secs = 5
-shutdown_grace_secs = 5
-client_command_timeout_secs = 10
-bootstrap_timeout_secs = 15
-bootstrap_retry_interval_ms = 50
-reconnect_attempts = 4
-reconnect_initial_backoff_ms = 100
-reconnect_max_backoff_ms = 1000
-switch_attach_retry_attempts = 3
-switch_attach_retry_backoff_ms = 50
-remote_pairing_ttl_secs = 300
-remote_pairing_wait_secs = 300
-remote_auth_timeout_secs = 10
-remote_heartbeat_interval_secs = 30
-remote_heartbeat_timeout_secs = 10
-remote_max_messages_per_second = 30
-remote_max_connections = 4
-remote_admission_attempts_per_minute = 6
-remote_max_unauthenticated_per_ip = 2
-remote_max_admission_peers = 4096
-remote_max_paired_devices = 64
-max_frame_bytes = 1048576
-max_prompt_bytes = 131072
-max_label_bytes = 256
-max_identifier_bytes = 128
-max_ticket_bytes = 1024
-max_runtime_value_bytes = 4096
-max_capabilities = 16
+# session_catalog_path = "~/.daimonos/catalog.sqlite3"
 ```
 
 Catalog reconciliation advances at most one configured batch per shared
@@ -1237,6 +1219,20 @@ Catalog reconciliation advances at most one configured batch per shared
 successful list-triggered passes; every page remains explicitly `incomplete`
 until the sweep finishes. Timed-out blocking jobs retain their concurrency
 permit until SQLite or the bounded directory scan returns.
+
+#### Cross-key validation
+
+Most bounds are per-key and noted above. These are checked against *another*
+key, so a change to one can be rejected because of the other:
+
+- `session_list_snapshot_entries` must be at least `session_list_page_size`.
+- `session_catalog_query_timeout_ms` must exceed `session_catalog_busy_timeout_ms`.
+- `persistence_retry_max_backoff_ms` must be at least `persistence_retry_initial_backoff_ms`.
+- `reconnect_max_backoff_ms` must be at least `reconnect_initial_backoff_ms`.
+- `max_tool_event_output_bytes` must not exceed `max_frame_bytes / 8`.
+- `max_prompt_bytes` must leave its worst-case JSON-escaped event inside `max_frame_bytes`.
+
+A failed check is a startup error naming the key, not a silent clamp.
 
 ### `[tui]` — Interactive terminal frontend
 
