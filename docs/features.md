@@ -3,7 +3,9 @@
 In-depth behaviour of individual daimonos features. These sections used to
 live in [configuration.md](configuration.md); they describe how a feature
 behaves rather than which keys configure it. For keys, defaults and file
-locations see the [configuration reference](configuration.md).
+locations see the [configuration reference](configuration.md); for the
+opt-in run options several of these features interact with, see
+[cli-options.md](cli-options.md).
 
 ## Contents
 
