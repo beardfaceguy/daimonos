@@ -1,7 +1,125 @@
 # Configuration Reference
 
 Daimonos uses a TOML config file for tuning indexing, search, and process
-behavior. All settings have sensible defaults — configuration is optional.
+behavior, plus a separate `agent.env` for provider credentials and agent
+behaviour. The TOML settings all have defaults; the agent env file does not.
+
+## Quick start
+
+Daimonos reads **two** configuration files, and they differ in an important way:
+
+| File | Required? | Default behaviour |
+| --- | --- | --- |
+| `daimonos.toml` | Optional | Every setting has a default; omit the file entirely and daimonos runs |
+| `agent.env` | **Required** for `agent`, `chat` and `acp` | No defaults in code. A missing required key is a startup error, not a fallback |
+
+So "configuration is optional" applies to `daimonos.toml` only. If you are
+setting daimonos up for the first time, the agent env file below is the whole
+job.
+
+### Smallest agent.env that starts
+
+Write this to `~/.config/daimonos/agent.env`. These six keys are required
+unconditionally; daimonos refuses to start if any is missing or empty.
+
+```sh
+DAIMONOS_AGENT_PROVIDER=openrouter
+DAIMONOS_AGENT_MODEL=anthropic/claude-sonnet-4.6
+DAIMONOS_AGENT_BASE_URL=https://openrouter.ai/api/v1
+DAIMONOS_AGENT_API_KEY=sk-...
+DAIMONOS_AGENT_APPROVAL_MODE=interactive
+DAIMONOS_AGENT_COMPACTION=off
+```
+
+- `PROVIDER` is `anthropic`, `openai` or `openrouter` — the wire dialect, not
+  the vendor of the model.
+- `APPROVAL_MODE` is `auto`, `interactive` or `paranoid`.
+- `COMPACTION=off` is the simplest valid choice and needs no other keys.
+
+Keep the file readable only by you; it holds an API key:
+
+```sh
+chmod 600 ~/.config/daimonos/agent.env
+```
+
+### With compaction on
+
+`COMPACTION=on` makes three more keys required. Watermarks must satisfy
+`0 < LOW_WATER < HIGH_WATER < 1`.
+
+```sh
+DAIMONOS_AGENT_COMPACTION=on
+DAIMONOS_AGENT_COMPACTION_HIGH_WATER=0.75   # compact at 75% of budget
+DAIMONOS_AGENT_COMPACTION_LOW_WATER=0.50    # evict down to 50%
+DAIMONOS_AGENT_OUTPUT_RESERVATION=8192      # tokens reserved for the reply
+```
+
+The budget is `CONTEXT_WINDOW - OUTPUT_RESERVATION`.
+`DAIMONOS_AGENT_CONTEXT_WINDOW` stays optional: when omitted, daimonos asks the
+provider for the effective model's window and fails at startup if it cannot be
+determined, rather than quietly disabling compaction. Set it explicitly when
+your provider does not report a window.
+
+### OpenAI-compatible gateways
+
+For a gateway that fronts several vendors over an OpenAI-compatible API, use
+`openrouter` — see [Choosing a provider for an OpenAI-compatible
+gateway](#choosing-a-provider-for-an-openai-compatible-gateway) for why
+`openai` is the wrong choice there.
+
+```sh
+DAIMONOS_AGENT_PROVIDER=openrouter
+DAIMONOS_AGENT_MODEL=claude-opus-5.5
+DAIMONOS_AGENT_BASE_URL=https://api.cheaperinference.com/v1
+DAIMONOS_AGENT_API_KEY=ci_live_...
+DAIMONOS_AGENT_APPROVAL_MODE=interactive
+DAIMONOS_AGENT_COMPACTION=off
+```
+
+Everything after this section is reference material; you do not need to read it
+front to back.
+
+## Contents
+
+- [Quick start](#quick-start)
+  - [Smallest agent.env that starts](#smallest-agentenv-that-starts)
+  - [With compaction on](#with-compaction-on)
+  - [OpenAI-compatible gateways](#openai-compatible-gateways)
+- [Config File Location](#config-file-location)
+  - [Which config file is in use?](#which-config-file-is-in-use)
+- [CLI run options](#cli-run-options)
+- [Agent Environment File](#agent-environment-file)
+  - [Choosing a provider for an OpenAI-compatible gateway](#choosing-a-provider-for-an-openai-compatible-gateway)
+  - [Controlled model transport (`--model-profile`)](#controlled-model-transport---model-profile)
+  - [Tool approval lists (`DAIMONOS_AGENT_PERMISSION_MODE`)](#tool-approval-lists-daimonos_agent_permission_mode)
+  - [Agent Skills (`DAIMONOS_SKILL_DIR`)](#agent-skills-daimonos_skill_dir)
+  - [Reasoning effort (`DAIMONOS_AGENT_THINKING`)](#reasoning-effort-daimonos_agent_thinking)
+  - [Provider prompt caching (`DAIMONOS_AGENT_PROMPT_CACHE`)](#provider-prompt-caching-daimonos_agent_prompt_cache)
+- [Settings](#settings)
+  - [`[index]` — Workspace Indexing](#index--workspace-indexing)
+  - [`[search]` — Search Limits](#search--search-limits)
+  - [`[process]` — Command Execution](#process--command-execution)
+  - [`[tool_output]` — Model-visible tool results](#tool_output--model-visible-tool-results)
+  - [`[loop_detector]` — Tool retry-storm detection](#loop_detector--tool-retry-storm-detection)
+  - [`[mcp]` — MCP server (`--mcp`)](#mcp--mcp-server---mcp)
+  - [`tool-contract` command — effective tool contract dump](#tool-contract-command--effective-tool-contract-dump)
+  - [`[session]` — Daemon-owned agent sessions](#session--daemon-owned-agent-sessions)
+  - [`[tui]` — Interactive terminal frontend](#tui--interactive-terminal-frontend)
+  - [`[acp]` — Native agent protocol (`acp`)](#acp--native-agent-protocol-acp)
+  - [`[reviewer.audit]` — Local run audit bounds](#revieweraudit--local-run-audit-bounds)
+  - [`[logging]` — Runtime Diagnostics](#logging--runtime-diagnostics)
+  - [`[observability]` — OTLP/Langfuse Tracing](#observability--otlplangfuse-tracing)
+  - [Offline evidence workers (ADR-032)](#offline-evidence-workers-adr-032)
+  - [`[analytics]` — Token & Latency Tracking](#analytics--token--latency-tracking)
+  - [Correlating with agent-runtime sessions](#correlating-with-agent-runtime-sessions)
+  - [`[discord]` — Discord Integration Foundation](#discord--discord-integration-foundation)
+  - [`[kgl]` — Knowledge-Graph Layer](#kgl--knowledge-graph-layer)
+  - [`[prompts]` — Model-Facing Prompt Overrides](#prompts--model-facing-prompt-overrides)
+  - [`[tools.<id>]` — Tool Plugins (Advanced)](#toolsid--tool-plugins-advanced)
+- [Feature documentation](#feature-documentation)
+- [Environment Variables](#environment-variables)
+- [Performance Tuning Tips](#performance-tuning-tips)
+  - [OpenRouter structural request tracing (opt-in)](#openrouter-structural-request-tracing-opt-in)
 
 ## Config File Location
 
@@ -53,261 +171,28 @@ marker and the file that wins (or `built-in defaults` if none exist), then
 exits without starting the server. In non-MCP modes daimonos also logs
 `config: loaded from …` to stderr at startup (add `--verbose` in `--mcp` mode).
 
-## Caller-owned state (`--state-dir`)
+## CLI run options
 
-Use `--state-dir PATH` to keep Daimonos-owned frontend state outside the
-workspace and HOME. The caller must create a private, writable
-state directory that does not overlap the workspace after symlink resolution.
-See `StateAuthority` in `src/state_root.rs` and ADR-021 for the boundary.
+Run options that change what a run may do are documented in
+[cli-options.md](cli-options.md), not here. Two of them change which
+configuration sources are read at all, so they bear directly on
+[Config File Location](#config-file-location) above:
 
-Daimonos rejects an internal configuration destination outside that root.
-It also rejects MCP client roots that overlap the selected state directory.
-When selected, automatic HOME config discovery is disabled. Explicit and
-workspace config files remain available.
+- [`--state-dir`](cli-options.md#caller-owned-state---state-dir) — keeps
+  frontend state outside the workspace and HOME, and disables automatic HOME
+  config discovery.
+- [`--ignore-config-files`](cli-options.md#explicit-only-configuration---ignore-config-files)
+  — refuses every implicit configuration source, so only explicit
+  caller-supplied inputs are honoured.
 
-This option does **not** make the workspace read-only or confine tool reads.
-Without the option, existing state locations remain unchanged.
-`mcp-config` rejects the option with reason `state_mode_unsupported`.
+The rest govern run behaviour rather than configuration:
 
-With selected state, agent frontends do not discover HOME agent environments,
-user instructions, global skills, or Zed MCP settings. Explicit inputs remain
-available. Use `--agent-env` or `DAIMONOS_AGENT_ENV` to select the agent file.
-Pass an explicit output directory with `--dump-prompts`.
-The session-store layout is defined by `StateAuthority::verify_session_store`.
-To avoid HOME writes during startup, selected-state CLI registration checks
-executable presence on `PATH` without running version probes. An executable can
-still fail when a caller invokes it.
-
-## Confined filesystem access
-
-`--confine-paths` fixes local filesystem reads to the workspace.
-`--confine-root PATH` selects a different root and also enables confinement.
-The root remains fixed when
-the logical working directory changes or an interactive agent starts a daemon.
-The Linux implementation requires `openat2` and procfs. It fails closed when
-those facilities are unavailable. Other platforms do not yet have an adapter.
-
-Confinement governs filesystem access only. The raw native protocol opcode
-`env_get` (17) stays available and can return a variable from the Daimonos
-process environment. No MCP or agent tool exposes this opcode. Only the native
-protocol client, which already supplies the process environment, can send it.
-See ADR-022 and `FilesystemAuthority` in `src/path_policy.rs`.
-
-Confined `read_file`, `ls`, `search`, `diff_files`, and skill reads use the
-fixed authority. Native `stat` and `glob` use it too. Automatic walks skip
-unsafe entries and report aggregate counts. The index walk limits and
-`reviewer.tool_limits` in `daimonos.default.toml` bound traversal.
-
-Tools without a confined adapter are not advertised and cannot run. Explicit
-local CLI tools and local stdio MCP servers are refused. `--dump-prompts` and
-`session export --output` are refused because their writes are not mediated.
-Explicitly forwarded HTTP MCP
-servers remain a separate trust boundary. This is not a sandbox for
-external services or a read-only workspace; the read-only gate below is a
-separate, independent option.
-
-Workspace-discovered control files are read through the authority. Explicit
-caller-selected control files remain separate inputs. An explicit `--config`
-file is trusted caller input: the control paths it names, such as prompt
-overrides, `[agent.mcp] servers_file`, and Zed settings, are also read without
-the authority. A workspace `daimonos.toml` does not grant this trust. Do not
-pass `--config` a file that the evidence can modify. OAuth credentials, request
-tracing, and `--debug-thoughts` require `--state-dir` in confined mode. Global
-ignore files outside the root are not read. Confined glob patterns with a parent
-component after a wildcard are refused. Procfs symlink stat does not expose
-target text.
-
-## Read-only workspace (`--workspace-read-only`)
-
-`--workspace-read-only` prohibits every Daimonos-initiated workspace mutation
-for the whole run — startup, tool calls, and teardown. It is independent of
-`--confine-paths` and `--state-dir`; any combination is allowed. When absent,
-behavior is unchanged (default off).
-
-While it is on:
-
-- Every requested workspace mutation is refused before it runs, with the named
-  error `workspace_write_forbidden`. `write_file`, `edit_file`, and
-  `append_file` are refused for **every target path** — including paths
-  **outside** the workspace — and no write is relocated: a refused write writes
-  nowhere. `snapshot restore` is always refused; `snapshot create`/`delete` are
-  refused unless the snapshot store is relocated outside the workspace (then
-  they only read the workspace and write the relocated store). `kgl_query` and
-  `kgl_assert` are refused unless the KGL store is relocated (their store open
-  would otherwise create `<workspace>/.kgl`). Refusals apply at every dispatch
-  boundary, including each `batch` child.
-- Opaque local tools whose effects cannot be mediated are refused with
-  `tool_policy_unsupported`: arbitrary `exec`/background processes, the repair
-  helper, tool pipelines/registration, `execute_script`, and the external CLI
-  plugins (`git`, `gh`, `cargo`, `pytest`, `docker`, `curl`, `shellcheck`,
-  `npm`, `discord`). An allowlist entry cannot override these refusals. This
-  holds in every frontend: `execute_script` is refused before any Starlark runs
-  over MCP and in `daimonos agent` / `chat` / `acp` (the shared agent run loop),
-  not only on the MCP path.
-- Read and metadata tools keep working: `read_file`, `ls`, `search`,
-  `diff_files`, `git_read` (its private status scratch is relocated outside the
-  workspace), `workspace_info`, `get_tool_schema`, `list_tool_signatures`,
-  `list_all_tools`, `session_stats`, `set_verbosity`, and
-  `set_external_session_id`.
-- Internal state (logs, analytics, index, snapshots, KGL, checkpoints) is never
-  written under the workspace. It uses `--state-dir` when provided. Without
-  `--state-dir`, any internal writer whose configured or default destination
-  resolves inside the workspace is refused at startup with
-  `workspace_write_forbidden` rather than silently written or relocated — e.g.
-  a `logging.directory`, `tool_output.directory`, snapshot/process/`git_read`
-  status directory configured inside the workspace, enabled per-turn
-  `checkpoint`s (whose shadow repo defaults to `<workspace>/.daimonos/
-  checkpoints.git`), the structural request-trace directory
-  (`DAIMONOS_OPENROUTER_TRACE_DIR`), or the KGL autoindex/observation
-  (`DAIMONOS_KGL_AUTOINDEX` / `DAIMONOS_KGL_OBSERVE`). This refusal is
-  independent of `--state-dir`. The guarded set is the single registry
-  `run_policy::INTERNAL_WRITERS`, cross-checked against the reviewer-runtime
-  INVENTORIES.md W-rows by a completeness test.
-- Startup refusals use the reserved exit-2 taxonomy: the process prints
-  `{"error":{"code":"run_configuration_invalid","reason":"workspace_write_forbidden",...}}`
-  and exits 2 — the same shape as a state-authority failure — rather than a
-  top-level tool-refusal code. The `DAIMONOS_OPENROUTER_TRACE_DIR` destination
-  is resolved exactly as its writer resolves it (verbatim, no `~` expansion), so
-  the guard and the writer agree on whether it lands inside the workspace.
-- A session daemon carries `--workspace-read-only` as part of its launch
-  identity: a read-only client spawns a read-only daemon and refuses to attach
-  to a daemon that was started without the option, rather than being served by a
-  long-lived process whose admission is not read-only.
-
-The admission table lives in `src/run_policy.rs` (`ToolAdmission`,
-`EffectClass`). See ADR-022.
-
-## Local run audit (`--audit-path`)
-
-`--audit-path PATH` turns on a caller-requested, privacy-preserving run audit
-(WP08, FR-04). It is **default off**: without the option, behavior is unchanged
-and no audit file is written. The audit is independent of optional analytics and
-OTLP tracing, and works without controlled transport or a model profile.
-
-The audit is one private JSONL file, one line per event. The file is created
-with `O_CREAT | O_EXCL` and mode `0600`; an existing destination is **never**
-appended to (that is a write failure, below). Every line is a versioned record
-carrying `audit_version`, the shared `run_id`, a monotonic `sequence`, and a
-`kind`. The lifecycle is `run_start` first and `run_end` last; in between come
-`model_request`, `tool_call`, `tool_refusal`, and (wired by later packages)
-`probe_result` and `limit_hit` events.
-
-Privacy rules (ADR-006 D6, ADR-026) — the record never contains:
-
-- a credential **value**; only the credential **variable name** is recorded;
-- a model base URL's userinfo, port, path, or query; only its **host**;
-- prompt text, request/response/error bodies, or headers;
-- tool argument or result **contents**: arguments and results are recorded as
-  SHA-256 hashes of their canonical (sorted-key) bytes, never cleartext and
-  never a `Debug` string;
-- evidence-file contents.
-
-Unavailable metadata is recorded as explicit `null`, never invented.
-
-**Required-write failure contract (fail-closed).** Unlike OTLP tracing, which
-fails open, a requested audit is required: if the sink cannot be opened,
-written, or finished, the run stops with exit code `23`
-(`audit_write_failed`). An open failure stops the run **before any model
-request**; a mid-run write failure poisons the sink and aborts before further
-model or tool work. The diagnostic never echoes a secret.
-
-**Destination.** The path is resolved before any model work. With an explicit
-state root (`--state-dir`), the audit path must be **under** the state root; an
-outside path fails startup with exit `2` (`run_configuration_invalid`) and the
-error names both `--audit-path` and the offending path. Without `--state-dir`,
-the path must be **outside** the workspace (it is private run evidence, not
-workspace output). Event bounds come from `[reviewer.audit]` (below).
-
-**Supported frontend scope.** The audit is written only by the one-shot
-`daimonos agent --print` frontend. Because a run must never falsely look
-audited (ADR-026), every other frontend that accepts the global `--audit-path`
-— `chat`, `acp`, the MCP server, the session daemon, the interactive agent, and
-`agent --dry-run` — **refuses** the option at startup with exit `2`
-(`run_configuration_invalid`, reason `audit_unsupported_frontend`) rather than
-ignore it silently. The interactive agent refuses before any session-daemon
-launch, so a daemon never runs a falsely-audited session.
-
-## Explicit-only configuration (`--ignore-config-files`)
-
-`--ignore-config-files` refuses every *implicit* configuration source so a
-hostile workspace or home file cannot configure an opted-in run. It is a global
-run option and is default off: when it is absent, discovery is unchanged.
-
-When it is set, these implicit sources are disabled:
-
-- **Environment files:** a workspace `agent.env` and the
-  `~/.config/daimonos/agent.env` (or `$XDG_CONFIG_HOME`) fallback are not read
-  or applied.
-- **Config files:** a workspace `daimonos.toml` and the HOME/XDG config are not
-  read.
-- **Agent instructions:** global and workspace `agent-instructions.md` are not
-  read.
-- **Skills:** the global (`~/.agents/skills`) and workspace (`.agents/skills`)
-  roots are not discovered, and no skill executables are registered.
-- **MCP servers:** the default Zed `context_servers` settings file is not
-  opened.
-- **Ignore files:** `.gitignore`, `.ignore`, `.git/info/exclude`, and
-  global/parent ignore files do not steer any walker that an opted-in run can
-  reach: content `search` and `search mode="files"` (the filename index),
-  their confined `--confine-paths` equivalents, and `snapshot` create/restore.
-  Built-in hidden-file filtering is not an ignore file and is unchanged.
-- **CLI plugins:** only explicitly configured tools are registered; no
-  workspace or user plugins.
-
-Explicit, caller-supplied inputs remain honored: an explicit `--config PATH` and
-the control paths it names (prompt overrides, `[agent.mcp] servers_file`, Zed
-settings), together with `--agent-env`, `$DAIMONOS_AGENT_ENV`, and
-`--agent-instructions`. An invalid explicit input fails the run rather than
-falling back to another source (ADR-021).
-
-At startup the run prints a one-line JSON effective-policy report to stderr that
-names each ignored source by path, without reading its contents, for example:
-
-```json
-{"effective_policy":{"ignore_config_files":true,"ignored":[{"kind":"D01","label":"environment file","path":"/work/agent.env"}]}}
-```
-
-Under the option a hostile workspace `agent-instructions.md` (D04) is not
-layered into the agent system prompt, so it never reaches the model request.
-The index warm-up preflight (the over-broad-root guard) is covered by the
-ignore-file suppression above, so a hostile `.gitignore` cannot change which
-paths an opted-in run eagerly indexes.
-
-The option is part of a session daemon's launch identity: a daemon started with
-`--ignore-config-files` is distinct from one started without it, the same way
-`--confine-paths` pins a daemon. Reusing a running daemon with a different
-setting spawns a new one.
-
-Live remote model discovery is governed separately (see controlled transport
-and `DAIMONOS_AGENT_MODELS_DISCOVER`), not by this option.
-
-See ADR-021 and `src/discovery_policy.rs`.
-
-## No-follow symbolic links
-
-`--no-follow-symlinks` reports symbolic links as links and never reads or walks
-through them. It is independent of confinement: it can be used alone, and it
-can be combined with `--confine-paths` or `--confine-root`. When the option is
-absent, behaviour is unchanged (links inside the root resolve normally).
-
-With the option on, a `read_file` of any path containing a symlink component
-— the final element or an intermediate directory — is refused with the
-`symlink_refused` code and the link's literal, unresolved target text in the
-`target` field. The target is never opened or resolved, so no linked content is
-returned. Walks for `ls`, `search`, `glob`, and `find` list a link as a link
-but do not descend into it.
-
-No-follow is enforced through the same fixed-root filesystem authority as
-confinement (`openat2`/procfs on Linux; it fails closed when those are
-unavailable), so selecting it pins resolution to the workspace root and shares
-confined mode's startup requirements. `git_read` reads git objects rather than
-the filesystem, so a stored tree symlink is already reported as a `120000`
-blob whose content is the literal target text, without resolving through it.
-Operator configuration readers (skills, prompts, the agent environment file,
-editor configuration, and ignore files) follow links by design even under
-no-follow, because they read the operator's own startup files rather than
-workspace evidence presented to the model.
-See ADR-022 and `FilesystemAuthority` in `src/path_policy.rs`.
+- [Read-only workspace (`--workspace-read-only`)](cli-options.md#read-only-workspace---workspace-read-only)
+- [Local run audit (`--audit-path`)](cli-options.md#local-run-audit---audit-path)
+- [`--tool-allowlist PATH`](cli-options.md#--tool-allowlist-path-fr-02-wp06)
+- [Structured final output (`--final-output`)](cli-options.md#structured-final-output---final-output)
+- [Same-tool capability probe (`--capability-probe-payload`)](cli-options.md#same-tool-capability-probe---capability-probe-payload)
+- [Credential-free worker execution (`--worker-config`)](cli-options.md#credential-free-worker-execution---worker-config)
 
 ## Agent Environment File
 
@@ -402,6 +287,34 @@ DAIMONOS_AGENT_MODEL=gpt-5.6-sol
 DAIMONOS_AGENT_BASE_URL=https://api.openai.com/v1
 DAIMONOS_AGENT_API_KEY=sk-...
 ```
+
+### Choosing a provider for an OpenAI-compatible gateway
+
+`DAIMONOS_AGENT_PROVIDER` names the **wire dialect**, not the vendor of the
+model. A gateway that serves many vendors over one OpenAI-compatible API is
+reached with `openrouter`, whatever model you ask it for — including Anthropic
+and Google models.
+
+Use `openrouter` rather than `openai` for such a gateway. Both speak an
+OpenAI-compatible API, but they differ in two ways that matter:
+
+| | `openrouter` | `openai` |
+| --- | --- | --- |
+| Inference endpoint | `{base_url}/chat/completions` | `{base_url}/responses` |
+| Context window | queried live: `GET {base_url}/models`, reading `context_length` and falling back to `max_model_len` | looked up in a built-in table of known models |
+| A gateway's own model IDs | resolve, when the catalogue reports a window | are absent from the table, so the lookup fails |
+
+Because the `openai` adapter resolves windows from a built-in table, a
+gateway's model IDs are never in it, and `DAIMONOS_AGENT_COMPACTION=on` then
+fails at startup unless you set `DAIMONOS_AGENT_CONTEXT_WINDOW` by hand. With
+`openrouter` the window comes from the gateway's own catalogue and needs no
+manual value. Prompt caching via `DAIMONOS_AGENT_PROMPT_CACHE` also applies to
+Anthropic models through `openrouter`.
+
+Set `DAIMONOS_AGENT_BASE_URL` to the prefix the dialect expects. OpenAI-compatible
+APIs are usually rooted at a path ending in `/v1`, because the adapter appends
+`/chat/completions` and `/models` to it. The `anthropic` adapter instead appends
+`/v1/messages` itself, so its base URL must not already end in `/v1`.
 
 ### Controlled model transport (`--model-profile`)
 
@@ -987,26 +900,47 @@ unbounded; every realistic schema stays far below the limit. Context: ADR-030.
 These limits apply to transport-independent agent sessions shared by ACP,
 the local TUI/UDS client, and future remote clients.
 
+#### Keys you are most likely to set
+
+Everything below this table is bounded already and rarely needs touching;
+reach for it when you are diagnosing a specific limit.
+
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `socket_path` | workspace-derived | Optional local Unix socket override; by default a stable canonical-workspace hash allows distinct projects to run simultaneously. |
-| `max_active_tool_calls` | `16` | Maximum in-flight tool calls tracked by one session. Must be greater than zero. |
+| `session_catalog_path` | beside daemon database | Optional shared SQLite metadata catalog path. |
 | `max_sessions` | `64` | Maximum live sessions retained by one interactive session daemon. Must be greater than zero. |
 | `max_clients_per_session` | `4` | Maximum clients simultaneously attached to one session. Must be greater than zero. |
-| `event_queue_capacity` | `256` | Maximum canonical events queued per attached client. Must be greater than zero. |
-| `snapshot_entries` | `2000` | Maximum transcript entries and tool calls retained independently in a full attach snapshot. Must be greater than zero. |
-| `replay_events` | `512` | Maximum canonical session events retained for reconnect delta replay. |
 | `approval_timeout_secs` | `30` | Maximum seconds a daemon approval may wait before it is denied safely. |
-| `max_tool_event_output_bytes` | `65536` | Maximum UTF-8 bytes retained from one tool result in canonical events; range: 32 through one eighth of `max_frame_bytes`. |
-| `accept_error_backoff_ms` | `100` | Delay before retrying a recoverable local Unix listener accept failure. |
 | `idle_retention_secs` | `300` | Seconds before unloading a detached idle core while preserving its durable record for reattach; `0` keeps cores resident. |
+| `remote_max_connections` | `4` | Global concurrent remote WebSocket limit. |
+| `max_prompt_bytes` | `131072` | Maximum UTF-8 bytes in one prompt; its worst-case JSON-escaped event must fit within `max_frame_bytes`. |
+
+#### Attach snapshots and event replay
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `max_active_tool_calls` | `16` | Maximum in-flight tool calls tracked by one session. Must be greater than zero. |
+| `event_queue_capacity` | `256` | Maximum canonical events queued per attached client. Must be greater than zero. |
+| `timeline_entries` | `4000` | Maximum ordered timeline entries retained in a full attach snapshot; transcript entries and tool calls share the one budget. Must be greater than zero. Accepted as `snapshot_entries` for compatibility. |
+| `replay_events` | `512` | Maximum canonical session events retained for reconnect delta replay. |
+| `max_tool_event_output_bytes` | `65536` | Maximum UTF-8 bytes retained from one tool result in canonical events; range: 32 through one eighth of `max_frame_bytes`. |
+
+#### Session listing
+
+| Setting | Default | Description |
+|---------|---------|-------------|
 | `session_list_page_size` | `50` | Maximum entries returned by one daemon session-list page. |
 | `session_list_preview_bytes` | `256` | Maximum UTF-8 bytes retained in each local session-list preview. |
 | `session_list_cursor_bytes` | `128` | Maximum accepted opaque daemon session-list cursor size. |
 | `session_list_snapshot_entries` | `1000` | Maximum rows retained in one connection-bound listing snapshot. |
 | `session_list_snapshot_global_capacity` | `256` | Maximum live listing snapshots per trust domain across all connections; the oldest same-domain snapshot is invalidated first. |
 | `session_list_snapshot_ttl_secs` | `60` | Lifetime of one connection-bound listing snapshot. |
-| `session_catalog_path` | beside daemon database | Optional shared SQLite metadata catalog path. |
+
+#### Metadata catalog and payload persistence
+
+| Setting | Default | Description |
+|---------|---------|-------------|
 | `session_catalog_busy_timeout_ms` | `5000` | SQLite writer wait under multiprocess contention. |
 | `session_store_busy_timeout_ms` | `5000` | SQLite writer wait for canonical session payload operations. |
 | `session_archive_max_bytes` | `67108864` | Maximum bytes accepted from one imported session archive. |
@@ -1024,6 +958,12 @@ the local TUI/UDS client, and future remote clients.
 | `persistence_retry_max_backoff_ms` | `1000` | Maximum exponential payload-save retry delay. The serialized gate is held for every configured delay plus each blocking write attempt. |
 | `persistence_eviction_extension_secs` | `300` | Maximum extra idle retention granted to dirty/degraded sessions before forced eviction. |
 | `persistence_final_save_timeout_secs` | `5` | Maximum wait for one retention or shutdown final-save pass. |
+
+#### Daemon startup, reconnect and shutdown
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `accept_error_backoff_ms` | `100` | Delay before retrying a recoverable local Unix listener accept failure. |
 | `shutdown_grace_secs` | `5` | Maximum wait for daemon-owned prompt and client tasks during shutdown. |
 | `client_command_timeout_secs` | `10` | Maximum wait for a local frontend to receive a daemon command result. |
 | `bootstrap_timeout_secs` | `15` | Maximum wait for an automatically started session daemon to accept connections. |
@@ -1033,19 +973,27 @@ the local TUI/UDS client, and future remote clients.
 | `reconnect_max_backoff_ms` | `1000` | Maximum exponential reconnect delay. |
 | `switch_attach_retry_attempts` | `3` | Candidate attach attempts when rapidly switching back to a session whose prior connection may still be tearing down. |
 | `switch_attach_retry_backoff_ms` | `50` | Delay between transient client-limit switch retries. |
+
+#### Remote access
+
+| Setting | Default | Description |
+|---------|---------|-------------|
 | `remote_pairing_ttl_secs` | `300` | Lifetime of one single-use remote pairing claim. |
 | `remote_pairing_wait_secs` | `300` | Maximum wait for local approval of a pairing request. |
 | `remote_auth_timeout_secs` | `10` | Maximum time for the first remote authentication frame. |
 | `remote_heartbeat_interval_secs` | `30` | Idle interval before sending a WebSocket ping. |
 | `remote_heartbeat_timeout_secs` | `10` | Maximum wait for activity after a heartbeat ping. |
 | `remote_max_messages_per_second` | `30` | Per-connection WebSocket text/control-frame rate limit. |
-| `remote_max_connections` | `4` | Global concurrent remote WebSocket limit. |
 | `remote_admission_attempts_per_minute` | `6` | WebSocket upgrade limit per source IP. |
 | `remote_max_unauthenticated_per_ip` | `2` | Concurrent pre-authentication sockets allowed per source IP. |
 | `remote_max_admission_peers` | `4096` | Maximum source addresses retained by remote admission accounting. |
 | `remote_max_paired_devices` | `64` | Maximum paired devices retained during one daemon lifetime. Re-pairing replaces that device's previous ticket. |
+
+#### Protocol and size limits
+
+| Setting | Default | Description |
+|---------|---------|-------------|
 | `max_frame_bytes` | `1048576` | Maximum newline-delimited JSON frame size. |
-| `max_prompt_bytes` | `131072` | Maximum UTF-8 bytes in one prompt; its worst-case JSON-escaped event must fit within `max_frame_bytes`. |
 | `max_label_bytes` | `256` | Maximum UTF-8 bytes in a client label. |
 | `max_identifier_bytes` | `128` | Maximum UTF-8 bytes in session, client, request, approval, and option identifiers. |
 | `max_ticket_bytes` | `1024` | Maximum authentication ticket bytes. |
@@ -1080,67 +1028,14 @@ immediately before disconnect may need verification.
 
 ```toml
 [session]
+# Every key is optional and has a default; set only what you are changing.
+# Copying a full list of defaults pins today's values against future releases.
+max_sessions = 64            # live sessions retained by one daemon
+max_clients_per_session = 4  # clients attached to one session
+approval_timeout_secs = 30   # before an unresolved approval is denied
+idle_retention_secs = 300    # 0 keeps detached cores resident
 # socket_path = "~/.daimonos/custom-session.sock"
-max_active_tool_calls = 16
-max_sessions = 64
-max_clients_per_session = 4
-event_queue_capacity = 256
-snapshot_entries = 2000
-replay_events = 512
-approval_timeout_secs = 30
-max_tool_event_output_bytes = 65536
-accept_error_backoff_ms = 100
-idle_retention_secs = 0
-session_list_page_size = 50
-session_list_preview_bytes = 256
-session_list_cursor_bytes = 128
-session_list_snapshot_entries = 1000
-session_list_snapshot_global_capacity = 256
-session_list_snapshot_ttl_secs = 60
-session_catalog_busy_timeout_ms = 5000
-session_store_busy_timeout_ms = 5000
-session_archive_max_bytes = 67108864
-session_catalog_pending_entries = 1024
-session_catalog_write_batch = 64
-session_catalog_query_timeout_ms = 6000
-session_catalog_query_concurrency = 2
-session_catalog_fallback_entries = 256
-session_catalog_reconcile_entries = 128
-session_catalog_reconcile_interval_ms = 100
-session_catalog_full_rescan_secs = 60
-session_catalog_tombstone_retention_secs = 300
-persistence_retry_attempts = 3
-persistence_retry_initial_backoff_ms = 50
-persistence_retry_max_backoff_ms = 1000
-persistence_eviction_extension_secs = 300
-persistence_final_save_timeout_secs = 5
-shutdown_grace_secs = 5
-client_command_timeout_secs = 10
-bootstrap_timeout_secs = 15
-bootstrap_retry_interval_ms = 50
-reconnect_attempts = 4
-reconnect_initial_backoff_ms = 100
-reconnect_max_backoff_ms = 1000
-switch_attach_retry_attempts = 3
-switch_attach_retry_backoff_ms = 50
-remote_pairing_ttl_secs = 300
-remote_pairing_wait_secs = 300
-remote_auth_timeout_secs = 10
-remote_heartbeat_interval_secs = 30
-remote_heartbeat_timeout_secs = 10
-remote_max_messages_per_second = 30
-remote_max_connections = 4
-remote_admission_attempts_per_minute = 6
-remote_max_unauthenticated_per_ip = 2
-remote_max_admission_peers = 4096
-remote_max_paired_devices = 64
-max_frame_bytes = 1048576
-max_prompt_bytes = 131072
-max_label_bytes = 256
-max_identifier_bytes = 128
-max_ticket_bytes = 1024
-max_runtime_value_bytes = 4096
-max_capabilities = 16
+# session_catalog_path = "~/.daimonos/catalog.sqlite3"
 ```
 
 Catalog reconciliation advances at most one configured batch per shared
@@ -1149,6 +1044,20 @@ Catalog reconciliation advances at most one configured batch per shared
 successful list-triggered passes; every page remains explicitly `incomplete`
 until the sweep finishes. Timed-out blocking jobs retain their concurrency
 permit until SQLite or the bounded directory scan returns.
+
+#### Cross-key validation
+
+Most bounds are per-key and noted above. These are checked against *another*
+key, so a change to one can be rejected because of the other:
+
+- `session_list_snapshot_entries` must be at least `session_list_page_size`.
+- `session_catalog_query_timeout_ms` must exceed `session_catalog_busy_timeout_ms`.
+- `persistence_retry_max_backoff_ms` must be at least `persistence_retry_initial_backoff_ms`.
+- `reconnect_max_backoff_ms` must be at least `reconnect_initial_backoff_ms`.
+- `max_tool_event_output_bytes` must not exceed `max_frame_bytes / 8`.
+- `max_prompt_bytes` must leave its worst-case JSON-escaped event inside `max_frame_bytes`.
+
+A failed check is a startup error naming the key, not a silent clamp.
 
 ### `[tui]` — Interactive terminal frontend
 
@@ -1613,6 +1522,20 @@ source_pattern = "**/*.x07.json"
 manifest = "x07.json"
 ```
 
+## Feature documentation
+
+Behaviour of individual features is documented in [features.md](features.md), not here. This reference covers keys, defaults and file locations; that one covers what a feature does.
+
+- [Confined filesystem access](features.md#confined-filesystem-access)
+- [No-follow symbolic links](features.md#no-follow-symbolic-links)
+- [File evidence digests](features.md#file-evidence-digests)
+- [Read-only git (`git_read`)](features.md#read-only-git-git_read)
+- [Active-turn crash recovery](features.md#active-turn-crash-recovery)
+- [Restricted local container (FR-10)](features.md#restricted-local-container-fr-10)
+- [Cooperative tool budgets (FR-19, ADR-031)](features.md#cooperative-tool-budgets-fr-19-adr-031)
+
+The `git_read` limits table travelled with its feature section. If you would rather every key lived in this file, that table is the one thing to split back out.
+
 ## Environment Variables
 
 These are not part of the config file but affect daimonos behavior:
@@ -1672,358 +1595,3 @@ securely before it is rotated out.
 This captures Daimonos's outgoing schema, not OpenRouter's downstream transformed
 request. It cannot recover older requests, prove downstream behavior, or correlate
 raw model responses; the UUID is local, not a provider request ID.
-
-## File evidence digests
-
-Pass `--read-sha256` to add a lowercase SHA-256 digest to `read_file` and `git_read` with `command: show_file`. The digest covers all stored bytes, including original line endings. The offset, line limit, output cap, and unchanged-file cache do not change its meaning.
-
-A text result carries `sha256`. A binary `read_file` result carries `binary`, `size`, and `sha256` without content. A Git binary or output-limit refusal can carry `metadata.sha256`. The Git digest identifies the pinned blob bytes, not the current worktree or the Git object header. Strict-pinning rules still apply.
-
-Supply `--tool-input-bytes` and `--tool-timeout-ms` to bound this work. A one-line page can require a full file read. A budget failure returns no digest. When `read_file` detects a change on the opened handle, it returns `file_changed`; retry the read. This check is not a filesystem snapshot. Large filesystem reads still buffer the file; use a byte limit for untrusted sizes.
-
-Digest mode bypasses model-assisted reformatting for these two tools. A Git output cap too small for the complete metadata error stops startup with `digest_metadata_cap`. Without `--read-sha256`, the existing read shapes and Git cap behavior stay unchanged.
-
-## Read-only git (`git_read`)
-
-`git_read.strict_pinning` is false by default. Enable it to require explicit
-40-character SHA-1 commit identifiers. `diff` and `ancestry` then require `a` and
-`b`. Other permitted operations require `rev`. Names, ranges, implicit HEAD,
-short hashes, and annotated-tag object identifiers are rejected. `refs` and
-`worktree_status` are refused under this policy. Default revision resolution remains unchanged.
-
-`log` and `show_commit` accept `include_body=true`. Only that opt-in adds the
-`body` field to commit metadata. The existing response cap still applies.
-Bodies preserve Git's body text, including any trailing newline. Do not trim them before comparisons.
-
-The runner disables configured clean, smudge, and process filters in both modes.
-This is an approved security-fix exception to the unchanged-default rule.
-`worktree_status` does not apply those external transformations. It can report a
-modified file where ordinary Git reports a clean filtered file, including Git LFS cases.
-Do not interpret this result as filter-aware status. Built-in Git conversions can still apply.
-[ADR-019](adr/019-ignore-repository-filters.md) records the reason and the human approval.
-Status runs against private, frozen metadata with no filter definitions or include directives.
-Later changes to repository configuration cannot add executable filters to that process.
-`git_read.status_directory` can select an existing metadata directory outside the workspace.
-The default is the system temporary directory. The private directory is removed after the call.
-`git_read.max_status_metadata_bytes` defaults to 64 MiB and bounds the copied metadata.
-Unsupported filter keys or oversized configuration fail closed before reads.
-Strict pinning is not required for process hardening. It adds immutable input selection.
-
-
-The `[git_read]` section bounds local, pinned git reads. `GitReadConfig` in
-`src/config.rs` defines the defaults. `daimonos.default.toml` lists every key.
-ADR-017 records the safety boundary.
-
-| Key | Controls |
-|-----|----------|
-| `max_output_bytes` | Captured bytes per stream and serialized response bytes |
-| `max_file_bytes` | Blob size before content reads |
-| `max_lines` | Lines in `show_file` and `blame` |
-| `max_entries` | Tree entries, refs, status entries, and changed files |
-| `max_results` | Grep matches |
-| `max_commits` | Log entries |
-| `max_patch_bytes` | UTF-8 bytes in a patch preview |
-| `max_input_bytes` | Request size and repository metadata size |
-| `max_alternate_dirs` | Reachable alternate object stores |
-
-Each value must be positive. File and patch caps must not exceed the output cap.
-The output cap must fit the minimal structured error response.
-The effective response cap is the smaller of `git_read.max_output_bytes` and `tool_output.max_bytes`.
-Oversized responses fail before the shared output handler can spill them to disk.
-Caller limits can reduce a cap, but cannot increase it.
-`max_alternate_dirs` counts the primary store and its reachable alternate stores.
-The tool name `git_read` is reserved. A generic CLI configuration cannot replace it.
-
-`repo` names a repository root relative to the workspace, not the session's
-current directory. Git directories and alternate stores must also stay inside
-the workspace after symlink resolution. `worktree_status` ignores submodules.
-The tool requires git with `--no-lazy-fetch` support. Older git does not register it.
-History reads support bare repositories. `worktree_status` rejects them with `bare_repository`.
-Grep rejects stderr diagnostics instead of reporting a potentially incomplete search as successful.
-Malformed nested ranges return `rejected_argument`.
-
-Every successful result includes `repo` and `commits`. Annotated tags retain
-their object SHA and report their peeled commit SHA separately. Tags that name
-non-commit objects report a null commit SHA. `log` accepts one revision or an
-explicit `a..b` range. `diff` requires `a` and `b`, or `rev=a..b`.
-`show_commit` compares a merge commit with its first parent.
-
-`offset` starts at zero. `next_offset` continues a truncated page with the same
-arguments. Blame uses one-based `start_line` and `end_line`. Its continuation
-keeps those arguments and changes only `offset`. Patch previews do not support
-continuation. A truncated preview is not a complete patch.
-
-Failures return `error.kind` and `error.message`. Required kinds are
-`unknown_revision`, `path_not_found`, `object_missing`, `binary_file`,
-`repo_outside_workspace`, and `rejected_argument`. Binary errors include metadata,
-not content. Additional kinds describe invalid repositories, I/O failures,
-unavailable tools, and git errors. Oversized captures or responses return
-`output_limit` with `truncated: true`. They never return partially parsed records.
-
-Agent mode can grant `git_read` without granting `git`:
-
-```dotenv
-DAIMONOS_AGENT_ALLOWED_COMMANDS=read_file,search,workspace_info,git_read
-```
-
-MCP mode does not enforce this agent allowlist. MCP clients must expose only the
-required read tools. Do not expose `exec`, `batch`, or `execute_script` to a
-strictly read-only reviewer. Their internal calls do not apply the agent policy.
-
-## Active-turn crash recovery
-
-When chat persistence is enabled, SessionCore writes recovery projections at authoritative turn boundaries.
-`DAIMONOS_CHAT_PERSIST` controls whether ACP sessions have persistence.
-Checkpoint saves reuse the configured persistence retries and writer-generation guards.
-They do not store individual streamed tokens or commit the live turn early.
-The session file format remains unchanged.
-
-ACP shutdown drains cancelled turns and MCP bridges within `[acp.mcp].teardown_timeout_secs`.
-A timeout does not remove the latest completed recovery checkpoint.
-Storage failures remain visible as degraded durability until a full save succeeds.
-
-[ADR-020](adr/020-durable-turn-checkpoints.md) explains the design and rollback behavior.
-[The glossary](contexts/session-durability/CONTEXT.md) defines checkpoint and canonical history.
-
-## Structured final output (`--final-output`)
-
-Opt-in (FR-01 / ADR-024). `daimonos agent --final-output <PATH>` makes a one-shot `--print` run end with a single schema-validated JSON document on stdout. The control file is JSON with these keys:
-
-- `schema` *or* `schema_path` (mutually exclusive; exactly one required) — the JSON Schema draft 2020-12 document for the final answer.
-- `tool_name`, `tool_description` — the final-answer tool the model sees. The schema is offered unchanged (no strict-subset rewrite). `tool_name` must not collide with a registered tool (startup exit 2).
-- `corrective_retries` — extra ending attempts after the first (dbunk uses 1).
-- `max_model_requests` (optional) — inclusive ceiling on model requests for the whole run; exceeding it fails with reason `turn_limit` (exit 24).
-
-Success emits only the validated argument JSON and one newline (exit 0). A failed ending writes a bounded JSON error object to stderr with `reason`, `validation_errors`, `attempts`, and `model_requests` (exit 20). An external schema reference is refused before any model request (`schema_unusable`, exit 20). Default off leaves agent mode unchanged.
-
-## `--tool-allowlist PATH` (FR-02, WP06)
-
-Enforce an explicit tool allowlist for a run. `PATH` is a JSON file holding an array of exact exported tool names, e.g. `["read_file", "search", "workspace_info"]`.
-
-- **Default off.** Omitting the flag keeps legacy behavior (all tools allowed).
-- An empty array `[]` grants no tools (deny-all), distinct from omitting the flag.
-- The model sees **exactly** the allowlisted tools in every listing, including lazy/`list_all_tools` listings.
-- Every call is checked before it runs, at every direct, batch, Starlark, `execute_script`, and remote/worker dispatch boundary; a composite must itself be listed and its inner calls are each checked.
-- An entry matching no known tool fails the run at startup (exit 2, `run_configuration_invalid`, reason `tool_allowlist_unknown_entry`). With `--final-output`, the designated final-answer tool must be listed explicitly (never added automatically).
-- Caller-owned: read only from this flag, never from workspace/user config or the environment; it can only narrow existing restrictions (the effective set is their intersection).
-- At startup the effective allowlist is reported on stderr: `{"effective_tool_allowlist": [...]}`. This is the intersection with the run's active legacy restriction (the agent-env `allowed_commands`), i.e. the set the run will actually permit — not necessarily the raw list.
-- Scope of the report (FR-02, ADR-023, r3 decision): the `effective_tool_allowlist` reflects the allowlist intersected with the agent-env `allowed_commands` only. The rest of `SafetyPolicy::gate` — `denied_commands`, permission-mode patterns, and approval mode — is NOT folded into this report (a session-free full-gate evaluation at startup is not a small change, and permission/approval yield an *ask*, not an exclusion). Those checks still refuse at the dispatch boundary regardless, so enforcement is unaffected; only the one-line report may list a name that `denied_commands` would additionally block.
-- The policy filters every tool-name surface, not just execution: `tools/list`, `list_all_tools`, `get_tool_schema`, `list_tool_signatures`, the MCP server instructions, the session-daemon socket listing, and the agent's offered catalog. An unlisted tool is never served, probed, or dumped.
-- Agent-family catalogs (r3 fix, ADR-023 R1/R2): the model-facing catalog of `agent --print`, `daimonos chat`, `daimonos acp`, and the interactive/session-daemon agent is built from one source (`tool_facade::active_schemas_for_policy`), which the allowlist filters — so every one of those frontends offers the model exactly the allowlist (no per-frontend filter). Forwarded/outbound MCP tools offered to the model obey the same allowlist. The embedded Starlark signature block inside the `execute_script` tool *description* is filtered too, so under an active allowlist it never names an unlisted tool (e.g. `write_file`).
-- With `--final-output`, if the designated final-answer tool is omitted from the allowlist the run fails at startup (exit 2, `run_configuration_invalid`, reason `tool_allowlist_missing_final_output`). It is never added automatically.
-- A config-registered custom local tool (`[tools.*]` in `daimonos.toml`) is a dispatchable name and may be allowlisted. Workspace/user config can neither set nor disable the allowlist (`--tool-allowlist` is the sole source).
-- Refusals carry the `tool_not_allowed` code and are recorded in the `--audit-path` record.
-- Honored on every frontend and carried in the session-daemon launch identity, so daemon reuse cannot bypass it.
-- Composite delegation (r4 fix, ADR-023 R1): the composite opcodes `tool_pipeline` and `lint_repair` run an inner registered tool named by their `tool_id` argument. That inner name is now checked against the allowlist before the tool runs, so a *listed* `tool_pipeline`/`lint_repair` can never reach an *unlisted* registered `[tools.*]` tool (PM Q-FR-02-1). A refused inner tool never runs and the refusal carries `tool_not_allowed`, naming the inner tool.
-- Remote and worker tool names (r4 note, R2): in this package the allowlist may name only native tools and config-registered `[tools.*]` local tools. Remote MCP (`server/tool`) forwarded names cannot be placed on the allowlist yet — listing one fails startup as an unknown entry. Caller-supplied worker tool names (`mcp__{worker}__{tool}`), however, MAY be allowlisted when `--worker-config` is set (WP10, FR-05): they are validated against the discovered worker catalog after discovery, and any allowlist entry that names no tool of the frozen run — including a native name such as `read_file`, which dispatches to nothing in worker mode — ends the run at startup (exit 2, `run_configuration_invalid` / `tool_allowlist_unknown_entry`, naming the entry) before the first model request. Consequently, while an allowlist is active every forwarded/outbound MCP tool is removed from the model catalog and refused at dispatch (there is no allowlist entry that could admit it).
-- A malformed `--tool-allowlist` file (not valid JSON, or not a JSON array of strings) and an unreadable file both fail the run at startup (exit 2, `run_configuration_invalid`, reason `tool_allowlist_invalid`); the read/parse error is reported and the file is never silently treated as “no list”.
-
-## Same-tool capability probe (`--capability-probe-payload`)
-
-Opt-in (FR-04 requirements 14–17 / ADR-027). `daimonos agent --print --capability-probe-payload <PATH>` sends **exactly one** unretried probe request before any evidence tool runs, to prove the endpoint can drive the *same* final-answer tool the run depends on. `PATH` is a JSON file holding one minimal, schema-valid payload for the final-answer tool.
-
-- **Default off.** Without the flag, behavior is unchanged and no probe is sent.
-- **Requires `--final-output` (FR-01) and `--model-profile` (controlled transport).** Omitting either is a startup refusal: exit `2`, `{"error":{"code":"run_configuration_invalid","reason":"capability_probe_requires_final_output"|"capability_probe_requires_model_profile",...}}`, naming the offending option. The probe flag is **agent-only**: `chat`, `acp`, and the session daemon reject it as an unexpected argument; `--dry-run` cannot send a probe and is refused (it already conflicts with `--final-output` at parse).
-- **Local payload validation first.** The payload is parsed and validated against the final-answer schema **locally, before anything is sent**. An unreadable file, invalid JSON, or a payload that fails the schema is a caller configuration error (exit `2`, reason `capability_probe_payload_invalid`), and no request is sent.
-- **Frozen catalog.** The probe offers the byte-equivalent frozen run tool catalog (the final-answer tool plus every tool the run will offer); no dummy substitute. It instructs the model to call the final-answer tool once with the payload. Text/reasoning beside the single final call is allowed.
-- **One pass, everything else stops.** A pass is exactly one schema-valid call to the final-answer tool. Every other outcome — text only, the wrong tool, two or more calls, invalid arguments, or an endpoint error (a 503, a 3xx redirect, or a timeout) — yields the distinct `model_unsupported` exit (`21`) with `{"error":{"code":"model_unsupported","reason":...}}` on stderr and **no further work** (the agent loop never starts; no evidence tool and no returned probe call is executed). The probe is exactly one HTTP attempt even when the run's profile permits retries.
-- **Counts against the ceiling.** The single probe request counts against the `--final-output` `max_model_requests` ceiling (the loop is seeded with the probe's request), so the probe cannot smuggle an extra request past the inclusive limit.
-- **Audited.** With `--audit-path`, the verdict is recorded as one `probe_result` event (`status` `model_supported`/`model_unsupported`, plus `reason` on failure); the credential value never appears. No live credentialed endpoint is required. The probe request's `http_status`, `retry_index`, and the profile's `wire` are recorded on that same `probe_result` event (the probe is one request to the model endpoint). Its endpoint-reported token counts are recorded on that event as `usage` (the same `{input_tokens, output_tokens}` shape as `model_request.usage`, zero counts when the endpoint reports none). A failed probe also makes the terminal `run_end` record its `exit_code` 21 / `status` `model_unsupported`, matching the process exit. For the agent loop's own requests over the controlled transport, each `model_request` event carries the observed `http_status`, `retry_index`, and `wire`.
-
-Model-facing probe wording lives in `prompts/capability_probe.md` (the system-turn framing) and `prompts/capability_probe_directive.md` (the user-turn directive template, into which only the final-tool name and the payload are interpolated as data). See `src/capability_probe.rs` and ADR-027.
-## Restricted local container (FR-10)
-
-Build from a pinned Git tree, not a dirty worktree. The build can download base images, packages, and locked Cargo dependencies. It does not publish an image. Run these commands at the repository root (Docker, Git, and Python 3.11+):
-
-```sh
-rev=$(git rev-parse HEAD)
-version=$(git show "$rev:Cargo.toml" | python3 -c 'import sys,tomllib; print(tomllib.load(sys.stdin.buffer)["package"]["version"])')
-git archive "$rev" Dockerfile .dockerignore Cargo.toml Cargo.lock daimonos.default.toml src prompts |
-  docker build --build-arg SOURCE_COMMIT="$rev" --build-arg VERSION="$version" -t "daimonos-local:$rev" -
-docker run --rm --pull=never --network none "daimonos-local:$rev" --version
-```
-
-After CLI syntax validation, `--version` prints identity and exits without starting even a selected subcommand. Invalid syntax still returns exit 2.
-
-The OCI labels `org.opencontainers.image.version` and `org.opencontainers.image.revision` describe the executable. The MCP `serverInfo.version` still reports the package version. The tool contract has its own version. A native build without a supplied commit reports `source_commit unknown`; it does not query the runtime workspace.
-
-Start the worker with a private, writable state mount. The UID and GID of that mount must match the process. Mount only the evidence the worker should see. Keep model credentials and the Docker socket outside the container.
-
-```sh
-docker run --rm -i --pull=never --read-only --network none --cap-drop ALL \
-  --user 12345:12345 --security-opt no-new-privileges \
-  --mount "type=bind,src=$PWD,dst=/review,readonly" \
-  --tmpfs /state:rw,noexec,nosuid,nodev,uid=12345,gid=12345,mode=0700 \
-  "daimonos-local:$rev" --workspace /review --state-dir /state \
-  --workspace-read-only --ignore-config-files mcp
-```
-
-For `--worker-config`, use `docker` as the worker command and pass the arguments above as individual array entries. The host runs the model; the container serves the same MCP stdio protocol. Do not allocate a TTY. The no-argument image command still serves MCP in `/workspace`. A different workspace requires only CLI arguments, not an entrypoint override.
-
-To verify an existing local image against the current checkout, set `DAIMONOS_TEST_IMAGE=daimonos-local:$rev` and run `python3 -m pytest tests/test_container_runtime.py tests/test_cli_modes.py`. Without the variable, pytest skips the Docker checks. A skip is not a successful container check.
-
-## Credential-free worker execution (`--worker-config`)
-
-Opt-in (FR-05 / ADR-028). `daimonos agent --worker-config <PATH>` makes a
-one-shot `--print` run execute **no tool in the model-side process**. The
-model-side process holds the credential and reaches the model endpoint; every
-non-final tool call is routed to a caller-supplied MCP-stdio *worker* or
-refused. There is no local/native/opcode/script fallback. The final-answer tool
-(`--final-output`, FR-01) stays intercepted and validated model-side and is
-never forwarded to a worker. Default off leaves agent mode byte-for-byte
-unchanged (the legacy ACP bridge remains fail-open).
-
-The control file is JSON:
-
-```json
-{ "workers": {
-    "toolside": { "command": "/abs/daimonos", "args": ["--mcp", "-w", "/evidence"],
-                  "env": { "PATH": "/usr/bin" } },
-    "compute":  { "command": "/abs/compute", "env": {} }
-} }
-```
-
-- `workers` — a required, non-empty map of worker name to definition. Each entry
-  has a required `command` (string), optional `args` (array of strings), and
-  optional `env` (object of string→string). Names are sorted for a deterministic
-  catalog and worker order.
-- **Credential-free by construction.** Each worker child is launched from a
-  *cleared* environment (`env -i`) plus **only** its explicit `env` map, so no
-  model credential, provider configuration, or inherited ambient variable
-  reaches it (AC-05.1). Executable lookup is caller-controlled: pass an absolute
-  `command`, or include `PATH` in `env`.
-- **Discovery before freeze.** All workers are connected and their tools
-  discovered (`initialize` + `tools/list`) before the model-visible catalog is
-  frozen. Tools are exported as `mcp__{worker}__{tool}`, exactly like the
-  forwarded bridge, so the `--tool-allowlist` (FR-02) and `--audit-path`
-  (FR-04) treat them uniformly. The model-visible catalog is the
-  worker-discovered tools only; no native in-process tool is offered.
-- **Admission.** A worker tool's only run-policy gate is the `--tool-allowlist`
-  check at the agent-loop dispatch boundary (`run_policy::ToolPolicy::allows`).
-  Worker tools are the caller's sandbox: they are **not** path-checked and are
-  **not** refused by `--workspace-read-only` (PM FR-05). The caller must
-  separately sandbox the workers (stdio alone is not proof of confinement).
-- **Fail-closed.** A malformed, unreadable, or empty control file fails at
-  startup with `run_configuration_invalid` (exit 2) before any model request or
-  worker launch. A required worker that cannot launch or handshake aborts the
-  run with `worker_unavailable` (exit 22) and never falls back to a local tool.
-- **No-fallback liveness.** A worker that exits, closes stdio, or stalls during
-  a call ends the run with the distinct `worker_unavailable` failure (exit 22);
-  the failed dispatch is recorded in the `--audit-path` record (under the
-  `worker` route with reason `worker_unavailable`) and **no further tool runs**.
-- **Agent-only.** `--worker-config` is honored only by the one-shot `--print`
-  path. It conflicts with `--interactive` and `--dry-run` (refused at startup by
-  the argument parser), and the `chat`, `acp`, and session-daemon frontends do
-  not carry it at all (unexpected-argument error). An entry in `--tool-allowlist`
-  that names a worker-scoped tool (`mcp__…`) is cross-checked after worker
-  discovery and before the first model request: an entry that no worker serves
-  fails the run at startup (exit 2, `run_configuration_invalid`, reason
-  `tool_allowlist_unknown_entry`, naming the entry), never silently later at
-  dispatch. Native and final-answer names are validated earlier at parse.
-- **No credential disclosure.** Beyond the cleared environment, a worker whose
-  explicit `env` value or `args` entry *discloses* the resolved model credential
-  is refused before any worker starts (exit 2, `run_configuration_invalid`,
-  reason `worker_credential_disclosure`). The diagnostic names the worker and
-  the location (an env value, or `args[index]`) but never the credential value.
-- **Launcher.** The cleared-environment launcher (`env`) is resolved by
-  ABSOLUTE path (`/usr/bin/env`, then `/bin/env`), never through an inherited
-  `PATH`. A `command` containing `=` is rejected at parse (it would be misparsed
-  by `env` as an assignment). On a platform that ships no `env` at those paths,
-  credential-free worker execution is unavailable and the launch fails with
-  `worker_unavailable` (exit 22).
-- **Reaping.** Every owned worker child is reaped through the managed lifecycle
-  on every ending (normal, worker-abort, final-output failure): teardown signals
-  the worker's process group `SIGTERM`, waits a bounded grace, then `SIGKILL`s
-  the group — so no worker child (or descendant, e.g. an `unshare` wrapper)
-  outlives the run even when a graceful `shut_down` cannot reap it. On non-Unix
-  platforms reaping relies on the SDK's `kill_on_drop` at process exit.
-
-See ADR-028 and `tests/test_worker_isolation.py`.
-
-## Cooperative tool budgets (FR-19, ADR-031)
-
-Three default-off, global command-line options bound the resources a single
-top-level tool call may consume. They are caller-owned (never read from
-`daimonos.toml`) and, when none is set, every tool behaves exactly as before.
-
-- **`--tool-timeout-ms N`** — an absolute deadline, in milliseconds, for the
-  call. A hit returns the reviewed `tool_timeout` code with no partial result.
-- **`--tool-input-bytes N`** — a logical input-byte ceiling for the call. It
-  counts the file content that a tool reads or scans. For `git_read show_file`,
-  it counts the complete pinned blob once per read, not the page or the JSON response.
-  A hit returns `tool_input_limit`.
-- **`--tool-max-entries N`** *(proposed)* — a directory-entry ceiling for the
-  call (e.g. `ls` walking). A hit returns `tool_input_limit` naming
-  `directory entries`. (The reviewed interface row has no separate code for the
-  entry limit; integrator decision D56 reuses `tool_input_limit`.)
-
-Each value must be a positive integer; `0` is rejected at startup (exit `2`).
-
-**No partial success.** A limit hit is a typed tool failure naming which limit
-was hit, the configured value, and the consumed value — never a truncated
-"successful" result.
-
-**One budget per call, shared by composites.** A `batch` and an
-`execute_script` share one budget with their children: a child inherits the
-remaining allowance and the same absolute deadline and cannot open a fresh
-top-level budget, so delegation cannot multiply the allowance.
-
-**Stopped work, not a stopped wait.** For `exec` and `git_read` the deadline is
-handed to the managed subprocess, which reaps the whole process group
-(`SIGTERM`, bounded grace, then `SIGKILL`) — so no child or grandchild outlives
-the `tool_timeout` result. On non-Unix platforms the subprocess stop relies on
-the managed lifecycle's `kill_on_drop`.
-
-**Output truncation is separate.** `--no-output-spill` bounds the *displayed*
-output of a result; it is not an input budget and a truncated result is never a
-budget failure.
-
-**Workers.** Worker-routed tool calls (`--worker-config`, WP10) run in a
-separate process that this process's budget cannot observe, so the deadline
-cannot stop that work and its input cannot be accounted. Rather than silently
-ignore a budget option in worker mode, a budgeted worker route is refused at
-startup with exit `2` (`run_configuration_invalid`, reason
-`tool_budget_worker_unenforceable`). Worker mode with no budget option is
-unchanged.
-
-Every frontend that builds a session from configuration honours the budget
-(the MCP server, `agent --print`, the interactive agent / session daemon,
-`chat`, `acp`, `batch`, and `execute_script`). For the interactive agent the
-budget is part of the session-daemon launch identity, so an attach to a daemon
-started under a different (or absent) budget is refused.
-
-See ADR-031 and `tests/test_tool_budgets.py`.
-
-#### Tool budgets — enforcement scope (WP18, FR-19)
-
-The default-off options `--tool-timeout-ms`, `--tool-input-bytes`, and
-`--tool-max-entries` are cooperative:
-
-- **Deadline.** Each tool call has the deadline. `read_file`, `ls`, and `search`
-  check it at work boundaries: between files, and for each read chunk of a
-  content search. A subprocess of `exec`, `git_read`, or a plugin is stopped at
-  the deadline with its process group (Linux; on other platforms the process
-  default timeout applies). A passed deadline returns `tool_timeout`. The check
-  is not preemptive: one slow system call can pass the deadline before the next
-  check.
-- **Input bytes.** `search` in content mode charges the bytes that it scans and
-  stops during the scan. `read_file` checks the file size before the read and
-  charges the whole file, also when `offset` and `limit` select a part.
-  `git_read show_file` resolves the commit and blob, obtains the stored size, and reserves that many bytes before reading the blob. This applies with or without `--read-sha256`. A failed reservation reports the attempted cumulative size and returns no content or digest. It takes precedence over display caps. The counter measures logical blob content, not physical I/O or Git metadata lookups. Each `show_file` call reserves the full size, even for another page of the same object. A later binary refusal, display cap, or read failure does not refund the reservation. A new top-level call starts a new budget.
-- **Entries.** `ls` charges each directory entry during the walk and stops at
-  the limit.
-- **Refused under an input or entry limit.** With `--tool-input-bytes` or
-  `--tool-max-entries`, a tool is admitted only when it meters its input or
-  reads no workspace or external content. Each other tool is refused with
-  `tool_policy_unsupported`: `exec`, the process plugins (`git`, `gh`, `cargo`,
-  `npm`, `pytest`, `docker`, `shellcheck`, `curl`), `edit_file`, `snapshot`,
-  `workspace_info`, tools from configuration, outbound MCP tools, and `search`
-  in files mode (the index does not report the content that it reads). With
-  `--confine-paths`, the offered tools `read_file`, `ls`, and `search` in
-  content mode stay available.
-  Only `show_file` supports Git reads under an input or entry limit. The other `git_read` commands return `tool_policy_unsupported` before repository discovery. A deadline alone does not restrict the choice of Git command. The generic native `tool_run` opcode has no input meter and refuses delegation under an input or entry limit; use the named `git_read` tool for a metered read.
-- **Refused under each budget option.** `tool_pipeline`, and a run with
-  `--worker-config` (at startup).
-
-Output truncation (`--no-output-spill`, `tool_output`) is a separate mechanism,
-never reported as a budget limit hit.

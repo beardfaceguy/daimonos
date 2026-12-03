@@ -13,6 +13,6 @@ Date: 2026-10-28
 - **Filter-free status:** Status without repository-configured external filter transformations. A filtered file can appear modified even when ordinary Git reports clean.
 
 [ADR-017](../../adr/017-git-read-tool.md) records why the tool is separate from `git`.
-[Configuration](../../configuration.md#read-only-git-git_read) names its limits.
+[Configuration](../../features.md#read-only-git-git_read) names its limits.
 
 _Anchors:_ src/plugins/git_read.rs::GitReadPlugin, src/plugins/git_read/runner.rs::ReadRepo, src/config.rs::GitReadConfig
