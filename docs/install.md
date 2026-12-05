@@ -18,6 +18,17 @@ For building from source:
 | **Rust** (stable) | 1.75+ | Builds the daimonos binary |
 | **Git** | any | Required for the `git` tool plugin |
 
+If you install Rust through `rustup`, also set a default toolchain:
+
+```bash
+rustup default 1.96.0
+```
+
+Building inside this repository works without one, because
+`rust-toolchain.toml` pins the version. A default is still needed because parts
+of the test suite run `cargo` in a temporary directory outside the repository,
+where the pin does not apply and rustup has nothing to fall back on.
+
 Optional (auto-detected at startup):
 
 | Dependency | Enables |

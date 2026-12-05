@@ -1,7 +1,10 @@
 # Run the test suites
 
 The full suites invoke installed CLI programs. They do not replace missing programs with stubs.
-Rust uses the repository's pinned toolchain in `rust-toolchain.toml`.
+Rust uses the repository's pinned toolchain in `rust-toolchain.toml`. Set a
+default toolchain as well — `rustup default 1.96.0`. The pin does not reach a
+`cargo` subprocess the cargo-plugin tests start in a temporary directory, and
+without a default those tests fail with `ok: false`.
 
 ## Prerequisites
 
