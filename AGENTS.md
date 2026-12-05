@@ -316,10 +316,15 @@ daimonos/
 
 | Dependency | Required by | Install |
 |-----------|-------------|---------|
-| Rust (stable) | Building daimonos | `rustup` |
+| Rust (stable) | Building daimonos | `rustup`, then `rustup default 1.96.0` |
 | `socat` | Manual testing via Unix socket | system package manager |
 | Python 3 + pytest | MCP protocol tests | `pip install -r tests/requirements.txt` |
 | Agent env file + provider API key | `agent`, `chat`, `acp` modes | `~/.config/daimonos/agent.env` (or `$DAIMONOS_AGENT_ENV`) |
+
+A default toolchain is needed even though `rust-toolchain.toml` pins the
+version: the cargo-plugin tests run `cargo` in a temporary directory outside
+the repository, where the pin does not apply. Without a default, those four
+tests fail with `ok: false`.
 
 The tool-server modes (`mcp`, `daemon`) need no API key. The agent modes load
 provider, model, key, approval mode, and compaction settings from the agent env
