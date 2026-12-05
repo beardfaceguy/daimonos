@@ -125,11 +125,29 @@ Code and commits reference Vikunja task ids as `#<id>` (for example
 are **Vikunja ids, not GitHub issue numbers** — this repo tracks no GitHub
 issues. GitHub PR numbers appear separately, e.g. `(#94)`.
 
-> **Caveat when querying Vikunja:** the MCP tool's `filter: "done = false"` is
-> applied client-side to one page at a time, so it silently reports zero open
-> tasks for projects whose open items fall on a later page. Page through with
-> `page`/`perPage` and filter the results yourself instead of trusting that
-> filter.
+> **Querying Vikunja:** the built-in Vikunja MCP server (`/api/v2/mcp`, Vikunja
+> 2.7.0 and later) filters **server-side**, so `filter` is trustworthy.
+> Verified 2026-12-04 against project 30: `project = 30 && done = false`
+> returned `total: 50` where unfiltered returned `total: 133`, and those 50 ids
+> were exactly the open tasks counted by hand across all three unfiltered
+> pages.
+>
+> Two things still bite:
+>
+> - **`per_page` is silently capped** at the instance's `maxitemsperpage` (50
+>   on this instance). Asking for 500 returns 50 and is *not* an error, so a
+>   single call is never proof you saw everything. Read `total_pages` from the
+>   v2 response envelope (`{"items": [...], "total": N, "page": N,
+>   "per_page": N, "total_pages": N}`) and page through.
+> - **Join operators are `&&` and `||`**, never `and`/`or`, and must be passed
+>   literally — an HTML-escaped `&amp;&amp;` fails with
+>   `invalid join operator "&"`.
+>
+> A previously used community MCP server applied `done = false` client-side to
+> one page at a time, silently reporting zero open tasks for projects whose
+> open items fell on a later page. That hazard belongs to that client, not to
+> the built-in server; if you are not on the built-in server, re-verify before
+> trusting a filter.
 
 ## Repo layout
 
@@ -546,7 +564,8 @@ project **30 (`daimonos working code`)** unless it clearly belongs to one of the
 projects in the id map above.
 
 - **Before starting work**: check whether a relevant task exists. If not, create
-  one. Remember the `done = false` filter caveat — page through instead.
+  one. `filter` is reliable, but `per_page` is capped — page through
+  `total_pages` rather than trusting one call's results.
 - **While working**: if scope changes or you discover sub-tasks, update the task
   description or create related tasks.
 - **After completing work**: mark the task done and record the commit. If the
