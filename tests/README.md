@@ -18,6 +18,15 @@ sudo apt-get update
 sudo apt-get install --yes git curl nodejs npm shellcheck python3-venv
 ```
 
+Arch Linux:
+
+```bash
+sudo pacman -S --needed git curl nodejs npm shellcheck python
+```
+
+`python3-venv` has no Arch counterpart; the `python` package already ships
+`venv` and `ensurepip`.
+
 macOS with Homebrew:
 
 ```bash
@@ -31,6 +40,12 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r tests/requirements.txt
 export PATH="$PWD/.venv/bin:$PATH"
 ```
+
+On Arch this virtual environment is required rather than optional: the system
+Python is externally managed (PEP 668) and refuses `pip install` into it. To use
+distribution packages instead, `sudo pacman -S python-pytest python-pygments`
+covers `tests/requirements.txt` — check that `python-pygments` still meets the
+version floor recorded there.
 
 ## Verify the environment
 
