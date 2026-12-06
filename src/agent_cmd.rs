@@ -108,7 +108,6 @@ pub struct ReportUsage {
     pub thinking_bytes: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
-    pub cost_usd: f64,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -172,7 +171,6 @@ impl RunReport {
                 thinking_bytes: result.usage.thinking_bytes,
                 cache_read_tokens: result.usage.cache_read,
                 cache_write_tokens: result.usage.cache_write,
-                cost_usd: result.usage.cost.total_usd,
             },
             evidence: ReportEvidence { status },
             duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
@@ -734,7 +732,6 @@ pub async fn run_agent_with(
             thinking_bytes: result.usage.thinking_bytes,
             cache_read_tokens: result.usage.cache_read,
             cache_write_tokens: result.usage.cache_write,
-            cost_usd: result.usage.cost.total_usd,
             stop_reason: result.stop_reason.as_str().to_string(),
             turns,
         });
@@ -1608,7 +1605,6 @@ mod tests {
                 "thinking_bytes": 0,
                 "cache_read_tokens": 13,
                 "cache_write_tokens": 17,
-                "cost_usd": 0.25,
             })
         );
         assert!(doc["evidence"]["status"].is_string());
@@ -1701,11 +1697,11 @@ mod tests {
 
         // Read the row through a second connection, not through the store.
         let db = rusqlite::Connection::open(&db_path).unwrap();
-        let row: (i64, i64, Option<i64>, i64, i64, i64, f64, String, i64) = db
+        let row: (i64, i64, Option<i64>, i64, i64, i64, String, i64) = db
             .query_row(
                 "SELECT input_tokens, output_tokens, reasoning_output_tokens,
                         thinking_bytes, cache_read_tokens, cache_write_tokens,
-                        cost_usd, stop_reason, turns
+                        stop_reason, turns
                  FROM agent_runs",
                 [],
                 |r| {
@@ -1718,15 +1714,11 @@ mod tests {
                         r.get(5)?,
                         r.get(6)?,
                         r.get(7)?,
-                        r.get(8)?,
                     ))
                 },
             )
             .unwrap();
-        assert_eq!(
-            row,
-            (101, 23, Some(4), 0, 3000, 200, 0.5, "end_turn".into(), 1)
-        );
+        assert_eq!(row, (101, 23, Some(4), 0, 3000, 200, "end_turn".into(), 1));
         assert_eq!(
             doc["usage"],
             serde_json::json!({
@@ -1736,11 +1728,10 @@ mod tests {
                 "thinking_bytes": row.3,
                 "cache_read_tokens": row.4,
                 "cache_write_tokens": row.5,
-                "cost_usd": row.6,
             })
         );
-        assert_eq!(doc["stop_reason"], row.7.as_str());
-        assert_eq!(doc["turns"], row.8);
+        assert_eq!(doc["stop_reason"], row.6.as_str());
+        assert_eq!(doc["turns"], row.7);
     }
 
     #[tokio::test]
