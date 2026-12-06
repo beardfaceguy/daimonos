@@ -6,6 +6,8 @@ default toolchain as well — `rustup default 1.96.0`. The pin does not reach a
 `cargo` subprocess the cargo-plugin tests start in a temporary directory, and
 without a default those tests fail with `ok: false`.
 
+`tests/conftest.py` sets `RUSTUP_AUTO_INSTALL=0` for the whole suite so a `cargo` probe in a daimonos subprocess never downloads and installs a pinned toolchain (even when a test replaces HOME).
+
 ## Prerequisites
 
 Install Git, curl, Node.js, npm, ShellCheck, Python, and Python virtual-environment support.

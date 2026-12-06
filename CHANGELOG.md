@@ -17,6 +17,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Fixed
 
 - `git_read show_file` now applies `--tool-input-bytes` to the full pinned blob even without a digest. Other Git reads refuse input or entry budgets they cannot enforce. Calls without those limits keep their previous behavior.
+- Startup `cargo` availability probe no longer installs a Rust toolchain. The
+  probe now sets `RUSTUP_AUTO_INSTALL=0`, so inside a project that pins a
+  toolchain via `rust-toolchain.toml` the rustup shim fails fast as
+  "toolchain is not installed" instead of downloading ~615 MB into
+  `$HOME/.rustup` when the toolchain is absent.
 
 ## [0.1.8] - 2026-11-24
 
@@ -411,81 +416,3 @@ This release has the 13 PRs that merged after v0.1.5 (#252 to #263, and #284).
 
 - Accepted ADRs 021 to 032 and the reviewer-runtime glossary (#256).
 - Vikunja project URLs in `AGENTS.md` (#263).
-
-## [0.1.5] - 2026-10-18
-
-The first release since v0.1.4 (May 2026). It spans about 250 merged PRs. The
-binary now also reports its real version: earlier releases still said 0.1.1.
-
-### Added
-
-- **Agent harness.**
-  - `daimonos agent` (one-shot), `daimonos chat` (REPL with `--resume`), and
-    an opt-in terminal UI.
-  - Daemon-owned sessions that survive client disconnects.
-  - Providers: Anthropic, native OpenAI Responses, and OpenRouter.
-  - Multi-provider routing with live model discovery and failover.
-- **Native ACP engine for Zed** (`daimonos acp`).
-  - Multi-session, with cross-process `session/load`.
-  - Model picker and per-session Thinking (reasoning-effort) selector.
-  - Plan updates, terminal cards, diff rendering, and slash commands.
-  - Consumes Zed-provided MCP servers.
-- **Portable Agent Skills.** `SKILL.md` discovery from `~/.agents/skills` and
-  `<workspace>/.agents/skills`, a native `skill` tool, `/name` invocation, and
-  Zed Skills UI integration.
-- **Outbound MCP.** Servers can be configured from a Claude-style
-  `mcpServers` file or Zed's `context_servers`, with OAuth grants.
-- **Context management.** Context-window compaction (ADR-002), offload
-  handles for large tool output (ADR-007), and `execute_script` LLM sub-calls
-  (ADR-008).
-- **Coordination and checkpoints.** Agent mail for multi-agent coordination
-  (ADR-009), and automatic per-turn workspace checkpoints.
-- **Observability.** Privacy-first OpenTelemetry / Langfuse tracing (ADR-006).
-- **Tools.**
-  - `git` `raw` passthrough for every git subcommand.
-  - `gh` `raw` passthrough plus PR, run, and issue commands.
-  - Resilient `edit_file` matching, `append_file`, and hybrid lazy indexing.
-- **Remote and repository.** A paired remote session gateway with an Android
-  controller (debug APK built in CI). Public-facing repository maintenance
-  files (`LICENSE`, `CONTRIBUTING.md`, `SECURITY.md`, `CODEOWNERS`).
-
-### Changed
-
-- MCP configuration can use Zed's JSONC `context_servers` directly, and
-  `daimonos mcp-config sync -- COMMAND` adapts it for file-only harnesses such
-  as Cursor ACP on every launch. Zed is now the default MCP source for new and
-  default-only Daimonos configurations. Existing users who want to keep
-  `~/.config/daimonos/mcp_servers.json` must set
-  `[agent.mcp].servers_file` explicitly. ACP empty-list recovery is limited to
-  clients identifying as Zed and is controlled by
-  `[acp.mcp].zed_config_fallback`.
-- **OpenRouter honors `DAIMONOS_AGENT_THINKING`** (default `medium`), which
-  adds billed reasoning tokens. Set `off` to keep the previous behavior.
-  OpenRouter requests default `max_tokens` to the model's catalog output
-  ceiling.
-- **Model-facing prompts and tool descriptions** live in `prompts/` and can be
-  overridden.
-- **CI.** Runners are pinned (check jobs on `ubuntu-26.04`, release builds
-  on `ubuntu-24.04`, so the glibc baseline is unchanged), and actions are
-  bumped past Node 20.
-- Expanded `.gitignore` to cover common local artifacts.
-
-### Fixed
-
-- **Closing a chat mid-command no longer orphans the command.** When an MCP
-  client disconnects or `daimonos mcp`/`acp` gets SIGTERM, SIGINT, or SIGHUP,
-  running commands' process groups are terminated. The new setting is
-  `[mcp] client_gone_poll_ms`.
-- **OpenRouter tool calls keep optional parameters optional**
-  (`strict: false`).
-- **The idle watchdog no longer kills a request in flight.**
-- **Agent turns recover from a mid-stream transport break** (HTTP/2 `CANCEL`,
-  connection reset, or abrupt idle disconnect) instead of dead-stopping. The
-  provider adapters classify such faults as retryable, so the turn resumes on
-  the bounded retry path (vikunja #1418). A recovered turn currently
-  re-streams the partial text it had already shown, so a repeated snippet
-  mid-turn is expected until the re-stream de-duplication follow-up lands.
-- **Release builds install cross targets on the pinned 1.96.0 toolchain**,
-  which unbreaks tagged releases.
-
-- Enforced tool allowlist (`--tool-allowlist PATH`, FR-02/WP06): an explicit JSON array of exact exported tool names is the effective policy at every model listing (tools/list, `list_all_tools`) and every dispatch boundary (direct MCP, batch children, Starlark `tool()`/opcode shortcuts, `execute_script`, the agent loop). Omitted = legacy (all tools); `[]` = none; unknown names fail at startup (exit 2 `run_configuration_invalid`). Caller-owned (never widened by workspace/env config); part of the session-daemon launch identity; refusals carry `tool_not_allowed` and reach the `--audit-path` record. The policy also filters `get_tool_schema`, `list_tool_signatures`, the MCP server instructions, the session-daemon socket listing, and the agent's offered catalog, so served/probed/dumped/dispatched sets agree; with `--final-output` an allowlist omitting the final-answer tool fails startup (`tool_allowlist_missing_final_output`); the reported effective list is the intersection with the agent-env `allowed_commands`; config-registered `[tools.*]` tools may be allowlisted. (r3) The model-facing catalog is now filtered at one source (`tool_facade::active_schemas_for_policy`), so `daimonos chat`, `daimonos acp`, and the session-daemon agent — not only `agent --print` — offer the model exactly the allowlist; forwarded MCP tools and the `execute_script` description's embedded Starlark signatures are filtered by the same policy. (r4) The composite opcodes `tool_pipeline` and `lint_repair` now check their inner `tool_id` against the allowlist before running it, so a listed composite can never reach an unlisted registered `[tools.*]` tool; a malformed or unreadable `--tool-allowlist` file fails startup with reason `tool_allowlist_invalid`; remote/worker tool names cannot be allowlisted in this package (deferred to WP10), so an active allowlist removes every forwarded MCP tool from the catalog.
