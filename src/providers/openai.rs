@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::providers::{
-    resolve_max_output, CompleteOpts, ContentBlock, Context, Cost, LlmProvider, LlmResponse,
-    Message, Role, StopReason, StreamEvent, ThinkingLevel, ToolSchema, Usage,
+    resolve_max_output, CompleteOpts, ContentBlock, Context, LlmProvider, LlmResponse, Message,
+    Role, StopReason, StreamEvent, ThinkingLevel, ToolSchema, Usage,
 };
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
@@ -129,7 +129,7 @@ impl LlmProvider for OpenAiProvider {
         if !status.is_success() {
             return error_response(status.as_u16(), &body);
         }
-        parse_response(&body, &opts.model)
+        parse_response(&body)
     }
 
     async fn stream(
@@ -236,7 +236,7 @@ impl LlmProvider for OpenAiProvider {
 
 fn is_gpt_56_sol(model: &str) -> bool {
     // Official model docs specify that the bare `gpt-5.6` alias routes to
-    // GPT-5.6 Sol, so it shares the same limits and pricing.
+    // GPT-5.6 Sol, so it shares the same limits.
     model == "gpt-5.6" || model == "gpt-5.6-sol" || model.starts_with("gpt-5.6-sol-")
 }
 
@@ -414,7 +414,7 @@ pub(crate) fn tools_to_wire(tools: &[ToolSchema]) -> Vec<Value> {
         .collect()
 }
 
-pub(crate) fn parse_response(body: &Value, model: &str) -> LlmResponse {
+pub(crate) fn parse_response(body: &Value) -> LlmResponse {
     let status = body["status"].as_str().unwrap_or_else(|| {
         if body["output"].is_array() && body["error"].is_null() {
             "completed"
@@ -452,7 +452,7 @@ pub(crate) fn parse_response(body: &Value, model: &str) -> LlmResponse {
         stop_reason,
         error_message,
         context_overflow,
-        usage: parse_usage(&body["usage"], model),
+        usage: parse_usage(&body["usage"]),
     }
 }
 
@@ -555,7 +555,7 @@ fn output_to_content(output: Option<&Vec<Value>>) -> Vec<ContentBlock> {
     content
 }
 
-fn parse_usage(usage: &Value, model: &str) -> Usage {
+fn parse_usage(usage: &Value) -> Usage {
     let total_input = usage["input_tokens"].as_u64().unwrap_or(0);
     let cache_read = usage["input_tokens_details"]["cached_tokens"]
         .as_u64()
@@ -563,21 +563,6 @@ fn parse_usage(usage: &Value, model: &str) -> Usage {
     let output = usage["output_tokens"].as_u64().unwrap_or(0);
     let reasoning_output = usage["output_tokens_details"]["reasoning_tokens"].as_u64();
     let input = total_input.saturating_sub(cache_read);
-    let (input_rate, cache_rate, output_rate) = pricing(model);
-    if (input > 0 || cache_read > 0 || output > 0)
-        && input_rate == 0.0
-        && cache_rate == 0.0
-        && output_rate == 0.0
-    {
-        tracing::debug!(
-            target: "daimonos::providers::openai",
-            event = "unknown_model_pricing",
-            model,
-        );
-    }
-    let input_usd = input as f64 / 1_000_000.0 * input_rate;
-    let cache_read_usd = cache_read as f64 / 1_000_000.0 * cache_rate;
-    let output_usd = output as f64 / 1_000_000.0 * output_rate;
     Usage {
         prompt_reported: usage["input_tokens"].is_u64(),
         input,
@@ -586,21 +571,6 @@ fn parse_usage(usage: &Value, model: &str) -> Usage {
         thinking_bytes: 0,
         cache_read,
         cache_write: 0,
-        cost: Cost {
-            input_usd,
-            output_usd,
-            cache_read_usd,
-            cache_write_usd: 0.0,
-            total_usd: input_usd + cache_read_usd + output_usd,
-        },
-    }
-}
-
-fn pricing(model: &str) -> (f64, f64, f64) {
-    if is_gpt_56_sol(model) {
-        (5.0, 0.5, 30.0)
-    } else {
-        (0.0, 0.0, 0.0)
     }
 }
 
@@ -703,7 +673,7 @@ impl StreamState {
                     .extend(output_to_content(Some(&vec![event["item"].clone()])));
             }
             Some("response.completed") | Some("response.incomplete") | Some("response.failed") => {
-                let mut parsed = parse_response(&event["response"], &self.model);
+                let mut parsed = parse_response(&event["response"]);
                 // Terminal response is authoritative even when output is empty;
                 // replace accumulated output-item events to avoid stale items.
                 self.content = std::mem::take(&mut parsed.content);
@@ -1220,11 +1190,9 @@ mod tests {
     }
 
     #[test]
-    fn model_metadata_and_pricing_use_same_predicate() {
+    fn model_metadata_recognises_only_the_known_window() {
         assert_eq!(known_context_window("gpt-5.6-sol"), Some(1_050_000));
-        assert_eq!(pricing("gpt-5.6-sol"), (5.0, 0.5, 30.0));
         assert_eq!(known_context_window("gpt-5.6-mini"), None);
-        assert_eq!(pricing("gpt-5.6-mini"), (0.0, 0.0, 0.0));
     }
 
     #[test]
@@ -1251,7 +1219,7 @@ mod tests {
             ],
             "usage":{}
         });
-        let first = parse_response(&response_body, "gpt-5.6-sol");
+        let first = parse_response(&response_body);
         assert_eq!(first.stop_reason, StopReason::ToolUse);
         let input = messages_to_input(&[
             Message::user("inspect"),
@@ -1281,14 +1249,11 @@ mod tests {
 
     #[test]
     fn visible_text_with_refusal_prefix_is_not_misclassified() {
-        let response = parse_response(
-            &json!({
-                "status":"completed",
-                "output":[{"type":"message","content":[{"type":"output_text","text":"[REFUSAL] is a literal marker"}]}],
-                "usage":{}
-            }),
-            "gpt-5.6-sol",
-        );
+        let response = parse_response(&json!({
+            "status":"completed",
+            "output":[{"type":"message","content":[{"type":"output_text","text":"[REFUSAL] is a literal marker"}]}],
+            "usage":{}
+        }));
         assert_eq!(response.stop_reason, StopReason::EndTurn);
         assert!(
             matches!(&response.content[0], ContentBlock::Text(text) if text.starts_with("[REFUSAL]"))
@@ -1305,7 +1270,7 @@ mod tests {
             ],
             "usage":{}
         });
-        let response = parse_response(&body, "gpt-5.6-sol");
+        let response = parse_response(&body);
         let ids = response
             .content
             .iter()
@@ -1322,13 +1287,10 @@ mod tests {
 
     #[test]
     fn missing_status_with_output_is_treated_as_completed() {
-        let response = parse_response(
-            &json!({
-                "output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],
-                "usage":{}
-            }),
-            "gpt-5.6-sol",
-        );
+        let response = parse_response(&json!({
+            "output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],
+            "usage":{}
+        }));
         assert_eq!(response.stop_reason, StopReason::EndTurn);
     }
 
@@ -1348,14 +1310,11 @@ mod tests {
 
     #[test]
     fn reasoning_without_encrypted_content_is_not_persisted() {
-        let response = parse_response(
-            &json!({
-                "status":"completed",
-                "output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"visible summary"}]}],
-                "usage":{}
-            }),
-            "gpt-5.6-sol",
-        );
+        let response = parse_response(&json!({
+            "status":"completed",
+            "output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"visible summary"}]}],
+            "usage":{}
+        }));
         assert!(!response
             .content
             .iter()
@@ -1376,7 +1335,7 @@ mod tests {
             ],
             "usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},"output_tokens":30,"output_tokens_details":{"reasoning_tokens":20}}
         });
-        let response = parse_response(&body, "gpt-5.6-sol");
+        let response = parse_response(&body);
         assert_eq!(response.stop_reason, StopReason::ToolUse);
         assert_eq!(response.usage.input, 60);
         assert_eq!(response.usage.cache_read, 40);
@@ -1396,18 +1355,12 @@ mod tests {
 
     #[test]
     fn reasoning_usage_distinguishes_unreported_from_reported_zero() {
-        let unreported = parse_usage(
-            &json!({"input_tokens": 1, "output_tokens": 1}),
-            "gpt-5.6-sol",
-        );
-        let reported_zero = parse_usage(
-            &json!({
-                "input_tokens": 1,
-                "output_tokens": 1,
-                "output_tokens_details": {"reasoning_tokens": 0}
-            }),
-            "gpt-5.6-sol",
-        );
+        let unreported = parse_usage(&json!({"input_tokens": 1, "output_tokens": 1}));
+        let reported_zero = parse_usage(&json!({
+            "input_tokens": 1,
+            "output_tokens": 1,
+            "output_tokens_details": {"reasoning_tokens": 0}
+        }));
         assert_eq!(unreported.reasoning_output, None);
         assert_eq!(reported_zero.reasoning_output, Some(0));
     }
@@ -1493,18 +1446,15 @@ mod tests {
 
     #[test]
     fn incomplete_response_drops_truncated_function_call_arguments() {
-        let response = parse_response(
-            &json!({
-                "status":"incomplete",
-                "incomplete_details":{"reason":"max_output_tokens"},
-                "output":[
-                    {"type":"function_call","call_id":"complete","name":"read_file","arguments":"{\"path\":\"a\"}"},
-                    {"type":"function_call","call_id":"truncated","name":"edit_file","arguments":"{\"path\":\"src/lib.rs\",\"edits\":["}
-                ],
-                "usage":{}
-            }),
-            "gpt-5.6-sol",
-        );
+        let response = parse_response(&json!({
+            "status":"incomplete",
+            "incomplete_details":{"reason":"max_output_tokens"},
+            "output":[
+                {"type":"function_call","call_id":"complete","name":"read_file","arguments":"{\"path\":\"a\"}"},
+                {"type":"function_call","call_id":"truncated","name":"edit_file","arguments":"{\"path\":\"src/lib.rs\",\"edits\":["}
+            ],
+            "usage":{}
+        }));
 
         assert_eq!(response.stop_reason, StopReason::MaxTokens);
         let tool_call_ids = response
@@ -1522,25 +1472,20 @@ mod tests {
     fn incomplete_refusal_and_errors_map_safely() {
         let incomplete = parse_response(
             &json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[],"usage":{}}),
-            "gpt-5.6-sol",
         );
         assert_eq!(incomplete.stop_reason, StopReason::MaxTokens);
         let refusal = parse_response(
             &json!({"status":"completed","output":[{"type":"message","content":[{"type":"refusal","refusal":"no"}]}],"usage":{}}),
-            "gpt-5.6-sol",
         );
         assert_eq!(refusal.stop_reason, StopReason::Refusal);
         assert_eq!(refusal.error_message.as_deref(), Some("no"));
         assert!(is_context_overflow_error("Maximum context length exceeded"));
-        let failed = parse_response(
-            &json!({
-                "status":"failed",
-                "error":{"message":"maximum context length exceeded"},
-                "output":[],
-                "usage":{}
-            }),
-            "gpt-5.6-sol",
-        );
+        let failed = parse_response(&json!({
+            "status":"failed",
+            "error":{"message":"maximum context length exceeded"},
+            "output":[],
+            "usage":{}
+        }));
         assert!(failed.context_overflow);
     }
 

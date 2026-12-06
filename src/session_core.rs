@@ -76,7 +76,6 @@ pub enum SessionPromptOutcome {
 pub struct SessionPromptExecution {
     pub outcome: SessionPromptOutcome,
     pub context_window: Option<u64>,
-    pub cumulative_cost_usd: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1163,7 +1162,6 @@ impl SessionCore {
             thinking_bytes: usage.thinking_bytes,
             cache_read: usage.cache_read,
             cache_write: usage.cache_write,
-            cost_usd_micros: usd_to_micros(usage.cost.total_usd),
         }
     }
 
@@ -2057,7 +2055,6 @@ impl SessionCore {
         }
 
         let should_persist = history_committed;
-        let cumulative_cost_usd = agent_session.total_usage().cost.total_usd;
         if history_committed {
             let mut client_ids = self.client_user_message_ids.lock().await;
             client_ids.push(client_user_message_id.unwrap_or_default());
@@ -2107,23 +2104,8 @@ impl SessionCore {
                 None => SessionPromptOutcome::Cancelled,
             },
             context_window,
-            cumulative_cost_usd,
         })
     }
-}
-
-fn usd_to_micros(value: f64) -> u64 {
-    if !value.is_finite() || value <= 0.0 {
-        if value != 0.0 {
-            tracing::debug!(
-                target: "daimonos::session_core",
-                event = "invalid_cumulative_cost",
-                value,
-            );
-        }
-        return 0;
-    }
-    (value * 1_000_000.0).round().min(u64::MAX as f64) as u64
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3131,14 +3113,6 @@ mod tests {
             ineligible_deadline_unix_ms: None,
             deadline_paused: false,
         }
-    }
-
-    #[test]
-    fn cumulative_cost_uses_bounded_microdollar_wire_units() {
-        assert_eq!(usd_to_micros(0.123_456_7), 123_457);
-        assert_eq!(usd_to_micros(f64::NAN), 0);
-        assert_eq!(usd_to_micros(-1.0), 0);
-        assert_eq!(usd_to_micros(f64::INFINITY), 0);
     }
 
     #[tokio::test]

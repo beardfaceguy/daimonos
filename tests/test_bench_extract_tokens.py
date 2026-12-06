@@ -45,7 +45,7 @@ def run_extractor(tmp_path, runtime, raw_text, tokenlog_text=None,
 
 def test_claude_usage_and_total(tmp_path):
     raw = json.dumps({
-        "type": "result", "is_error": False, "total_cost_usd": 0.0123,
+        "type": "result", "is_error": False,
         "usage": {
             "input_tokens": 100, "cache_creation_input_tokens": 20,
             "cache_read_input_tokens": 300, "output_tokens": 50,
@@ -57,27 +57,9 @@ def test_claude_usage_and_total(tmp_path):
     assert s["cache_read"] == 300
     assert s["output"] == 50
     assert s["total_tokens"] == 470  # 100+20+300+50
-    assert s["cost_usd"] == 0.0123
     assert s["is_error"] is False
     assert s["success"] is True
     assert s["runtime"] == "claude"
-
-
-def test_cursor_camelcase_usage_cost_null(tmp_path):
-    raw = json.dumps({
-        "type": "result", "is_error": False,
-        "usage": {
-            "inputTokens": 5, "cacheWriteTokens": 10,
-            "cacheReadTokens": 200, "outputTokens": 7,
-        },
-    }) + "\n"
-    s = run_extractor(tmp_path, "cursor", raw)
-    assert (s["input"], s["cache_write"], s["cache_read"], s["output"]) == (5, 10, 200, 7)
-    assert s["total_tokens"] == 222
-    assert s["cost_usd"] is None  # cursor emits no per-run cost
-    assert s["llm_calls"] is None
-    assert s["tool_calls"] == 0
-    assert s["is_error"] is False
 
 
 def test_cursor_counts_model_and_tool_calls_from_captured_stream(tmp_path):
@@ -167,7 +149,6 @@ def test_codex_turn_completed_usage_and_fresh_input(tmp_path):
     assert s["input"] == 100      # 1000 - 300 - 600 (fresh remainder)
     assert s["output"] == 40
     assert s["total_tokens"] == 1040  # 100+300+600+40 == prompt_total+output
-    assert s["cost_usd"] is None
     assert s["tool_calls"] == 0
     assert s["is_error"] is False
 
@@ -197,12 +178,12 @@ def test_daimonos_sums_tokenlog_within_window(tmp_path):
     # Two in-window call lines + one out-of-window line that must be excluded.
     lines = [
         json.dumps({"ts": "2026-01-01T00:01:00Z", "input": 10, "output": 5,
-                    "cache_write": 1, "cache_read": 2, "cost_usd": "0.0010"}),
+                    "cache_write": 1, "cache_read": 2}),
         json.dumps({"ts": "2026-01-01T00:02:00Z", "input": 20, "output": 6,
-                    "cache_write": 0, "cache_read": 4, "cost_usd": "0.0020"}),
+                    "cache_write": 0, "cache_read": 4}),
         # far outside the started/ended window -> excluded
-        json.dumps({"ts": "2027-01-01T00:00:00Z", "input": 999, "output": 999,
-                    "cost_usd": "9.9999"}),
+        json.dumps({"ts": "2027-01-01T00:00:00Z", "input": 999,
+                    "output": 999}),
         # a structured non-call event line -> skipped
         json.dumps({"event": "compaction", "evicted": 3}),
     ]
@@ -216,7 +197,6 @@ def test_daimonos_sums_tokenlog_within_window(tmp_path):
     assert s["llm_calls"] == 2   # window-filtered call count
     assert s["tool_calls"] is None
     assert s["is_error"] is False
-    assert abs(s["cost_usd"] - 0.0030) < 1e-9
     assert s["calls_with_context"] == 0
     assert s["context_coverage_pct"] == 0
     assert s["context_estimated_tokens_total"] is None

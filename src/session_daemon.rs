@@ -4681,7 +4681,6 @@ mod tests {
                 if request_id == "usage-1"
                     && usage.input == 0
                     && usage.output == 0
-                    && usage.cost_usd_micros == 0
         ));
 
         client

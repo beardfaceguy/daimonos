@@ -88,7 +88,7 @@ pub struct Usage {
     pub input: u64,
     pub output: u64,
     /// Reasoning-token detail already included in `output`; informational only
-    /// and never added again when computing totals/cost. `None` means the
+    /// and never added again when computing totals. `None` means the
     /// provider does not report this detail; `Some(0)` is a reported zero.
     pub reasoning_output: Option<u64>,
     /// Exact UTF-8 bytes emitted through `ThinkingDelta` for this call. This is
@@ -96,7 +96,6 @@ pub struct Usage {
     pub thinking_bytes: u64,
     pub cache_read: u64,
     pub cache_write: u64,
-    pub cost: Cost,
 }
 
 impl Usage {
@@ -112,15 +111,6 @@ impl Usage {
     pub fn prompt_tokens(&self) -> u64 {
         self.input + self.cache_read + self.cache_write
     }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct Cost {
-    pub input_usd: f64,
-    pub output_usd: f64,
-    pub cache_read_usd: f64,
-    pub cache_write_usd: f64,
-    pub total_usd: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1622,7 +1612,6 @@ mod tests {
         let r = LlmResponse::error("fail");
         assert_eq!(r.usage.input, 0);
         assert_eq!(r.usage.output, 0);
-        assert_eq!(r.usage.cost.total_usd, 0.0);
     }
 
     #[test]
@@ -1634,7 +1623,6 @@ mod tests {
         assert_eq!(u.thinking_bytes, 0);
         assert_eq!(u.cache_read, 0);
         assert_eq!(u.cache_write, 0);
-        assert_eq!(u.cost.total_usd, 0.0);
     }
 
     #[test]
@@ -1649,7 +1637,6 @@ mod tests {
             thinking_bytes: 9,
             cache_read: 30,
             cache_write: 20,
-            cost: Cost::default(),
         };
         assert_eq!(u.prompt_tokens(), 150);
         assert_eq!(Usage::default().prompt_tokens(), 0);

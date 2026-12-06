@@ -1,7 +1,7 @@
 # Daimonos agent-mode benchmark
 
 Measures how **daimonos itself, acting as the agent**, performs on a fixed suite
-of coding tasks: tokens consumed, provider cost, wall time, and a
+of coding tasks: tokens consumed, wall time, and a
 machine-checkable correctness verdict per task.
 
 This is *daimonos-as-agent* (`daimonos agent`, using its own native tools) — not
@@ -201,12 +201,14 @@ Each `tasks/NN-*.json` has a `prompt` and a `checks` array. Check shapes:
 
 `check_task.py` stamps `checks_passed`, `checks_total`, and `correct`
 (true / false / null-if-no-checks) into each task summary. `analyze.py` excludes
-`correct == false` and errored runs from token/cost aggregates so a model can't
+`correct == false` and errored runs from token aggregates so a model can't
 look cheap by failing.
 
-## Cost note
+## Unit note
 
-`analyze.py` reports the real `cost_usd` daimonos logs from the provider; no
-prices are hardcoded, so it stays correct as models and pricing change. The
-OpenRouter account this bills has auto top-up and no hard cap — always run the
-single-task smoke test before a full suite, and check the projected cost.
+The harness measures tokens, call counts and wall time. It reports no monetary
+cost: no provider measures it, and the figures daimonos used to derive came
+from compiled-in price tables, so they compared nothing (ADR-041). A run still
+bills the provider account, which has auto top-up and no hard cap — always run
+the single-task smoke test before a full suite, and check spend at the
+provider.

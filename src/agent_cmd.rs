@@ -1563,10 +1563,6 @@ mod tests {
             thinking_bytes: 5,
             cache_read: 13,
             cache_write: 17,
-            cost: crate::providers::Cost {
-                total_usd: 0.25,
-                ..Default::default()
-            },
         };
         let provider = MockProvider::new(vec![response]);
         let mut a = args("go");
@@ -1674,10 +1670,6 @@ mod tests {
             thinking_bytes: 0,
             cache_read: 3000,
             cache_write: 200,
-            cost: crate::providers::Cost {
-                total_usd: 0.5,
-                ..Default::default()
-            },
         };
         let provider = MockProvider::new(vec![response]);
         let mut a = args("go");

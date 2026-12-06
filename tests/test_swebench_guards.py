@@ -21,7 +21,6 @@ def test_guard_analysis_reports_correctness_tradeoff(tmp_path):
         json.dumps(
             {
                 "task_id": "a",
-                "cost_usd": 2.5,
                 "wall_ms": 250_000,
             }
         )
@@ -30,7 +29,6 @@ def test_guard_analysis_reports_correctness_tradeoff(tmp_path):
         json.dumps(
             {
                 "task_id": "b",
-                "cost_usd": 1.0,
                 "wall_ms": 350_000,
             }
         )
@@ -43,7 +41,6 @@ def test_guard_analysis_reports_correctness_tradeoff(tmp_path):
         json.dumps(
             {
                 "task_id": "not-an-instance-summary",
-                "cost_usd": 99,
                 "wall_ms": 999_000,
             }
         )
@@ -65,9 +62,9 @@ def test_guard_analysis_reports_correctness_tradeoff(tmp_path):
 
     report = json.loads(completed.stdout)
     assert report["instances"] == 2
-    assert report["observed_cost_usd"] == 3.5
-    assert report["would_trigger"] == ["a", "b"]
-    assert report["correct_would_trigger"] == ["a"]
+    # Only b crosses the wall threshold; a used to trigger on cost alone.
+    assert report["would_trigger"] == ["b"]
+    assert report["correct_would_trigger"] == []
     assert report["incorrect_would_trigger"] == ["b"]
 
 
@@ -76,7 +73,6 @@ def test_guard_analysis_rejects_conflicting_correctness(tmp_path):
         json.dumps(
             {
                 "task_id": "a",
-                "cost_usd": 2.5,
                 "wall_ms": 250_000,
                 "correct": False,
             }

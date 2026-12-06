@@ -5,7 +5,7 @@ Counterpart to run_agent.py: same instances, same checkout/diff/prediction
 flow, but the agent is `cursor-agent` in headless mode. Token accounting uses
 ../extract_tokens.py (cursor branch: usage is inline in the stream-json result
 event). As with ../bench-cursor.sh, cursor bills Cursor's backend — token and
-correctness parity only, no cost parity.
+correctness parity only.
 
 Usage:
   .venv/bin/python run_cursor.py --model MODEL [--instance-ids IDS]

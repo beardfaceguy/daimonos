@@ -2,7 +2,7 @@
 """Normalize per-task token usage across agent runtimes into one schema.
 
 Each runtime reports usage differently; this collapses them to:
-  input (fresh, non-cached) / cache_write / cache_read / output / total / cost
+  input (fresh, non-cached) / cache_write / cache_read / output / total
 where total = input + cache_write + cache_read + output (matches Cursor's
 admin-report "Total Tokens" definition, verified against a sample export).
 
@@ -171,13 +171,12 @@ def main(argv):
     except (ValueError, TypeError):
         exit_code = 0
 
-    m = {"input": 0, "cache_write": 0, "cache_read": 0, "output": 0, "cost": 0}
+    m = {"input": 0, "cache_write": 0, "cache_read": 0, "output": 0}
     tool_calls = 0
     llm_calls = None
     completed_tool_calls = None
     call_count_source = None
     is_error = True
-    cost = None  # null = unknown (Cursor: comes from admin CSV later)
     context_estimates = []
     execute_script_counts = []
     execute_script_max_argument_bytes = []
@@ -198,7 +197,6 @@ def main(argv):
         m["cache_write"] = usage.get("cache_creation_input_tokens") or 0
         m["cache_read"] = usage.get("cache_read_input_tokens") or 0
         m["output"] = usage.get("output_tokens") or 0
-        cost = (result.get("total_cost_usd") or 0) if result else 0
         tool_calls = count_tool_calls(events)
         is_error = exit_code != 0 or (
             (result.get("is_error", True) if result else True)
@@ -211,7 +209,6 @@ def main(argv):
         m["cache_write"] = usage.get("cacheWriteTokens") or 0
         m["cache_read"] = usage.get("cacheReadTokens") or 0
         m["output"] = usage.get("outputTokens") or 0
-        cost = None  # cursor-agent does not emit cost; joined from admin CSV
         (
             llm_calls,
             tool_calls,
@@ -244,7 +241,6 @@ def main(argv):
         # at 0 in case a provider double-reports.
         m["input"] = max(0, prompt_tokens - m["cache_write"] - m["cache_read"])
         m["output"] = usage.get("output_tokens") or 0
-        cost = None  # codex/OpenRouter exec stream carries no per-run cost here
         # Known limitation: codex emits tool activity as its own `item.completed`
         # item types (not the claude-style assistant `tool_use` block array that
         # count_tool_calls scans), so tool calls are reported as 0 here rather
@@ -283,11 +279,6 @@ def main(argv):
             m["cache_write"] += ev.get("cache_write") or 0
             m["cache_read"] += ev.get("cache_read") or 0
             m["output"] += ev.get("output") or 0
-            # cost_usd is logged as a fixed-decimal STRING (agent.rs), so coerce.
-            try:
-                m["cost"] += float(ev.get("cost_usd"))
-            except (TypeError, ValueError):
-                pass
             stop_reason = ev.get("stop_reason")
             if stop_reason == "tool_use":
                 tool_loop_calls += 1
@@ -330,7 +321,6 @@ def main(argv):
                     target.append(int(value))
             calls += 1
             saw_line = True
-        cost = m["cost"]  # OpenRouter path often reports 0; tokens are primary
         tool_calls = None  # the token log records LLM calls, not tool invocations
         llm_calls = calls
         is_error = exit_code != 0 or not saw_line
@@ -438,7 +428,6 @@ def main(argv):
             if execute_script_max_argument_bytes
             else None
         ),
-        "cost_usd": cost,
         "tool_calls": tool_calls,
         "llm_calls": llm_calls,
         "completed_tool_calls": completed_tool_calls,
@@ -451,7 +440,6 @@ def main(argv):
     with open(out_file, "w", encoding="utf-8") as handle:
         json.dump(summary, handle, indent=2)
 
-    cost_str = "n/a (csv)" if cost is None else ("$" + format(float(cost), ".4f"))
     calls_str = ("llm-calls:" + str(llm_calls)) if tool_calls is None else ("tools:" + str(tool_calls))
     print(
         "       tokens: " + f"{total:,}"
@@ -460,7 +448,6 @@ def main(argv):
         + " cr:" + f"{m['cache_read']:,}"
         + " out:" + f"{m['output']:,}" + ")"
         + " | " + calls_str
-        + " | cost:" + cost_str
         + " | wall:" + f"{wall_ms:,}" + "ms"
     )
     return 0

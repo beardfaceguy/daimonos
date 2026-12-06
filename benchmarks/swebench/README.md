@@ -44,7 +44,7 @@ Model/provider/key come from `~/.config/daimonos/agent.env`, exactly like
 `COMPACTION=off`).
 
 ```sh
-# Single-instance smoke test FIRST (same cost policy as ../README.md):
+# Single-instance smoke test FIRST (same spend policy as ../README.md):
 .venv/bin/python run_agent.py --docker \
   --instance-ids django__django-11815 --tag smoke
 
@@ -82,20 +82,15 @@ Report-only guard calibration never terminates a task:
 ```
 
 `benchmark.toml` is the single source for runner timeout/grace, settlement
-retries, per-instance report thresholds, the total experiment cost cap, and
-planning spend to date. CLI flags are explicit one-run overrides; operational
-defaults do not live in Python literals. The OpenRouter runner refuses to start
-another instance when remaining experiment budget is below the configured
-per-instance cost reserve. Cursor uses the shared timeout/grace but not the
-OpenRouter spend cap because it bills through Cursor's backend.
+retries, and the per-instance wall-time report threshold. CLI flags are
+explicit one-run overrides; operational defaults do not live in Python
+literals.
 
-After a normal run or handled interruption, update
-`experiment.planning_spend_to_date_usd` from the emitted
-`experiment-budget-summary.json`. A process/OS crash cannot execute Python's
-`finally`; reconcile any surviving partial token log before updating the
-tracked value.
+There is no spend cap. Daimonos reports no monetary cost — no provider measures
+it — so a cap expressed in dollars could only ever guard a fabricated number
+(ADR-041). Watch spend at the provider instead, and see the spend note below.
 
-Each instance summary records cost/wall crossings and the run writes
+Each instance summary records wall-time crossings and the run writes
 `guard-summary.json`. Replay the same policy over existing summaries, joining
 an evaluator report when `correct` is not already embedded. Run from
 `benchmarks/swebench/`:
@@ -109,7 +104,7 @@ an evaluator report when `correct` is not already embedded. Run from
 Report-only crossings are not savings claims; they identify which correct and
 incorrect tasks an enforcing guard would have interrupted.
 
-Each run writes `results/<run-id>/` with per-instance token/cost JSONs
+Each run writes `results/<run-id>/` with per-instance token JSONs
 (same schema as the in-house suite — `../analyze.py results/` works),
 `.patch` files, raw transcripts, and `preds.jsonl`.
 Docker runs additionally copy the instance-local analytics store into a private
@@ -119,11 +114,9 @@ filter/dedup flags, and batch sizes for loop diagnosis; full tool output and
 secrets are not stored. The summary's `tool_trace_rows` and `tool_trace_file`
 are null when analytics is disabled or the snapshot cannot be read.
 mini-swe-agent writes trajectories plus `preds.json`; normalize each trajectory
-through `extract_mini.py` before cross-harness analysis. The normalizer sums
-OpenRouter's per-generation `usage.cost`, the same accounting source Daimonos
-uses, and separates fresh/cache-write/cache-read prompt tokens; LiteLLM's
-aggregate is retained only as a consistency check. Cursor uses its own backend,
-so token/correctness comparisons are available but USD cost parity is not.
+through `extract_mini.py` before cross-harness analysis. The normalizer
+separates fresh/cache-write/cache-read prompt tokens. Comparison across
+harnesses is in tokens and correctness only (ADR-041).
 For current Cursor stream-json, the normalizer counts distinct `model_call_id`
 values plus at most one terminal assistant call. `tool_calls` counts distinct
 attempted `call_id` values across lifecycle events; `completed_tool_calls`
@@ -158,7 +151,7 @@ each project once; django/astropy/sympy etc. total a few GB).
   --max_workers 2 --run_id <run-id>
 ```
 
-Zero-LLM-cost plumbing check (evaluates the dataset's own gold patches):
+Zero-LLM plumbing check (evaluates the dataset's own gold patches):
 
 ```sh
 .venv/bin/python -m swebench.harness.run_evaluation \
@@ -170,12 +163,13 @@ Zero-LLM-cost plumbing check (evaluates the dataset's own gold patches):
 
 The harness writes `<model>.<run_id>.json` with `resolved_ids` /
 `unresolved_ids`; join those against the runner's per-instance JSONs to get
-correctness-gated token and cost aggregates.
+correctness-gated token aggregates.
 
-## Cost note
+## Spend note
 
 Same policy as `../README.md`: the OpenRouter account has auto top-up and no
-hard cap. Always run the single-instance smoke test and check its cost before
-launching the full 50. SWE-bench instances are far heavier than the in-house
+hard cap, and this harness does not enforce one. Always run the
+single-instance smoke test and check spend at the provider before launching
+the full 50. SWE-bench instances are far heavier than the in-house
 tasks — expect hundreds of thousands to millions of tokens per instance
 (see arXiv:2604.22750).

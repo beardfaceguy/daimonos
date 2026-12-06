@@ -324,8 +324,8 @@ pub async fn run_chat(
                 ChatCommand::Usage => {
                     let u = session.total_usage();
                     println!(
-                        "input={} output={} cache_read={} cache_write={} cost=${:.4}",
-                        u.input, u.output, u.cache_read, u.cache_write, u.cost.total_usd
+                        "input={} output={} cache_read={} cache_write={}",
+                        u.input, u.output, u.cache_read, u.cache_write
                     );
                 }
                 ChatCommand::Prompt(text) => {

@@ -314,7 +314,6 @@ data class SessionUsage(
     @SerialName("thinking_bytes") val thinkingBytes: Long,
     @SerialName("cache_read") val cacheRead: Long,
     @SerialName("cache_write") val cacheWrite: Long,
-    @SerialName("cost_usd_micros") val costUsdMicros: Long,
 )
 
 @Serializable

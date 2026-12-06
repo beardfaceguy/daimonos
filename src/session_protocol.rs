@@ -272,7 +272,6 @@ pub struct SessionUsage {
     pub thinking_bytes: u64,
     pub cache_read: u64,
     pub cache_write: u64,
-    pub cost_usd_micros: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -949,7 +948,6 @@ mod tests {
                     thinking_bytes: 3,
                     cache_read: 4,
                     cache_write: 1,
-                    cost_usd_micros: 125_000,
                 },
             })
             .unwrap(),
@@ -962,8 +960,7 @@ mod tests {
                     "reasoning_output": 2,
                     "thinking_bytes": 3,
                     "cache_read": 4,
-                    "cache_write": 1,
-                    "cost_usd_micros": 125000
+                    "cache_write": 1
                 }
             })
         );

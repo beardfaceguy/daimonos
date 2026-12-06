@@ -14,8 +14,8 @@
 # BILLING PARITY IS IMPOSSIBLE BY CONSTRUCTION: cursor-agent bills Cursor's own
 # backend account, NOT the OpenRouter `daimonos-testing` account daimonos uses.
 # Only model + reasoning-effort parity is achievable (gpt-5.6-sol at `high`).
-# cursor-agent does not emit per-run cost, so `cost_usd` is null in its
-# summaries (analyze.py shows n/a) — do not read a cursor-vs-daimonos cost
+# Comparison is token+correctness parity only (ADR-041: no monetary cost is
+# reported by either side).
 # number out of this; the comparison is tokens + correctness at matched effort.
 #
 # Usage:
@@ -76,7 +76,6 @@ echo "Binary:   $CURSOR_BIN"
 echo "Run dir:  $RUN_DIR"
 [ -n "$TASK_FILTER" ] && echo "Filter:   tasks matching '$TASK_FILTER'*"
 echo "NOTE: cursor bills Cursor's own backend, not OpenRouter — token/effort"
-echo "      parity only, no cost parity with daimonos runs."
 echo
 
 json_field() {
@@ -160,4 +159,4 @@ python3 "$SCRIPT_DIR/summarize.py" "$RUN_DIR"
 
 echo
 echo "Per-task JSON: $RUN_DIR/*.json"
-echo "cost_usd is null (cursor-agent emits no cost); this is token+correctness parity only."
+echo "Token+correctness parity only; no monetary cost is reported (ADR-041)."
