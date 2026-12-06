@@ -8,7 +8,7 @@ from pathlib import Path
 SCRIPT = Path(__file__).parents[1] / "benchmarks" / "benchmark_db.py"
 
 
-def write_run(results, run_id, total_tokens, cost):
+def write_run(results, run_id, total_tokens):
     run_dir = results / run_id
     run_dir.mkdir(parents=True)
     (run_dir / "task.json").write_text(json.dumps({
@@ -23,7 +23,6 @@ def write_run(results, run_id, total_tokens, cost):
         "output": 10,
         "prompt_tokens": total_tokens - 10,
         "total_tokens": total_tokens,
-        "cost_usd": cost,
         "llm_calls": 2,
         "correct": True,
         "checks_passed": 1,
@@ -34,8 +33,8 @@ def write_run(results, run_id, total_tokens, cost):
 
 def test_sync_is_idempotent_and_compare_enforces_scope(tmp_path):
     results = tmp_path / "results"
-    write_run(results, "baseline-run", 100, 1.0)
-    write_run(results, "candidate-run", 80, 0.7)
+    write_run(results, "baseline-run", 100)
+    write_run(results, "candidate-run", 80)
     manifest = tmp_path / "lineage.json"
     manifest.write_text(json.dumps({
         "schema_version": 1,
@@ -127,7 +126,6 @@ def test_sync_is_idempotent_and_compare_enforces_scope(tmp_path):
     assert comparison["total_tokens"]["candidate"] == 80
     assert comparison["total_tokens"]["delta_pct"] == -20
     assert comparison["per_task"]["task"]["delta_pct"] == -20
-    assert comparison["per_task"]["task"]["cost_usd"]["delta_pct"] == -30
     assert comparison["per_task"]["task"]["wall_ms"]["delta_pct"] == 0
 
     mismatch = subprocess.run(

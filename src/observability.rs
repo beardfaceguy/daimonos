@@ -84,7 +84,6 @@ impl GenerationSpan {
             "daimonos.usage.cache_read" = tracing::field::Empty,
             "daimonos.usage.cache_write" = tracing::field::Empty,
             "langfuse.observation.usage_details" = tracing::field::Empty,
-            "langfuse.observation.cost_details" = tracing::field::Empty,
             "gen_ai.response.finish_reasons" = tracing::field::Empty,
             "daimonos.context_overflow" = tracing::field::Empty,
             "daimonos.duration_ms" = tracing::field::Empty,
@@ -144,17 +143,6 @@ impl GenerationSpan {
                 "thinking_bytes": usage.thinking_bytes,
                 "cache_read": usage.cache_read,
                 "cache_write": usage.cache_write,
-            })
-            .to_string(),
-        );
-        self.span.record(
-            "langfuse.observation.cost_details",
-            serde_json::json!({
-                "input_usd": usage.cost.input_usd,
-                "output_usd": usage.cost.output_usd,
-                "cache_read_usd": usage.cost.cache_read_usd,
-                "cache_write_usd": usage.cost.cache_write_usd,
-                "total_usd": usage.cost.total_usd,
             })
             .to_string(),
         );
@@ -1354,7 +1342,7 @@ mod tests {
 
     #[test]
     fn generation_span_is_child_and_exports_usage_without_content() {
-        use crate::providers::{Cost, LlmResponse, StopReason, ThinkingLevel, Usage};
+        use crate::providers::{LlmResponse, StopReason, ThinkingLevel, Usage};
         use opentelemetry::trace::TracerProvider as _;
         use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
         use tracing_subscriber::layer::SubscriberExt;
@@ -1400,10 +1388,6 @@ mod tests {
                         thinking_bytes: 7,
                         cache_read: 30,
                         cache_write: 10,
-                        cost: Cost {
-                            total_usd: 0.0123,
-                            ..Cost::default()
-                        },
                     },
                 });
             });
@@ -1827,7 +1811,7 @@ mod tests {
 
     #[test]
     fn compaction_span_records_metadata_and_nests_summary_generation() {
-        use crate::providers::{Cost, LlmResponse, StopReason, ThinkingLevel, Usage};
+        use crate::providers::{LlmResponse, StopReason, ThinkingLevel, Usage};
 
         let (exporter, provider, subscriber) = in_memory_subscriber("compaction-test");
         tracing::subscriber::with_default(subscriber, || {
@@ -1873,7 +1857,6 @@ mod tests {
                             thinking_bytes: 0,
                             cache_read: 0,
                             cache_write: 0,
-                            cost: Cost::default(),
                         },
                     });
                 });
@@ -2032,7 +2015,7 @@ mod tests {
 
     // --- #1041 validation: hierarchy, privacy, overhead ---
 
-    use crate::providers::{Cost, LlmResponse, StopReason, ThinkingLevel, Usage};
+    use crate::providers::{LlmResponse, StopReason, ThinkingLevel, Usage};
 
     fn sample_generation(ordinal: u64, kind: &'static str) -> GenerationSpan {
         GenerationSpan::new(GenerationMetadata {
@@ -2062,10 +2045,6 @@ mod tests {
                 thinking_bytes: 0,
                 cache_read: 0,
                 cache_write: 0,
-                cost: Cost {
-                    total_usd: 0.01,
-                    ..Cost::default()
-                },
             },
         }
     }

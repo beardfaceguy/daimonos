@@ -45,12 +45,6 @@ def aggregate(summaries):
     cache_read = sum(summary.get("cache_read") or 0 for summary in summaries)
     output = sum(summary.get("output") or 0 for summary in summaries)
     wall_ms = sum(summary.get("wall_ms") or 0 for summary in summaries)
-    costs = [summary.get("cost_usd") for summary in summaries]
-    cost_usd = (
-        sum(float(cost) for cost in costs)
-        if costs and all(cost is not None for cost in costs)
-        else None
-    )
     context_calls = sum(summary.get("calls_with_context") or 0 for summary in summaries)
     components = defaultdict(float)
     for summary in summaries:
@@ -67,7 +61,6 @@ def aggregate(summaries):
         "cache_write_tokens": cache_write,
         "cache_read_tokens": cache_read,
         "output_tokens": output,
-        "cost_usd": cost_usd,
         "wall_ms": wall_ms,
         "mean_prompt_tokens_per_call": prompt_tokens / calls if calls else None,
         "mean_cache_read_per_call": cache_read / calls if calls else None,
@@ -101,17 +94,11 @@ def compare(baseline, candidate):
         - baseline["component_tokens_est_total"].get(name, 0)
         for name in sorted(component_names)
     }
-    cost_delta_pct = (
-        (candidate["cost_usd"] / baseline["cost_usd"] - 1.0) * 100.0
-        if baseline["cost_usd"] and candidate["cost_usd"] is not None
-        else None
-    )
     return {
         "total_prompt_token_delta": total_delta,
         "call_count_effect": call_effect,
         "mean_context_effect": context_effect,
         "reconstructed_delta": call_effect + context_effect,
-        "cost_delta_pct": cost_delta_pct,
         "wall_delta_pct": (
             (candidate["wall_ms"] / baseline["wall_ms"] - 1.0) * 100.0
             if baseline["wall_ms"]
@@ -175,8 +162,6 @@ def main(argv=None):
     print(f"  total prompt-token delta: {decomposition['total_prompt_token_delta']:+.0f}")
     print(f"  call-count effect:        {decomposition['call_count_effect']:+.1f}")
     print(f"  mean-context effect:      {decomposition['mean_context_effect']:+.1f}")
-    if decomposition["cost_delta_pct"] is not None:
-        print(f"  cost delta:               {decomposition['cost_delta_pct']:+.1f}%")
     if decomposition["wall_delta_pct"] is not None:
         print(f"  wall-time delta:          {decomposition['wall_delta_pct']:+.1f}%")
     print("  candidate component exposure:")

@@ -3,7 +3,7 @@
 
 For each instance: fresh checkout of the repo at base_commit, one
 `daimonos agent` invocation with the issue text, then `git diff` becomes the
-prediction. Token/cost accounting reuses ../extract_tokens.py against the
+prediction. Token accounting reuses ../extract_tokens.py against the
 --debug-tokens log delta, so analyze.py works on the per-instance JSONs.
 
 Usage:
@@ -53,12 +53,7 @@ def load_benchmark_config(path):
         },
         "guard": {
             "mode",
-            "max_instance_cost_usd",
             "max_instance_wall_seconds",
-        },
-        "experiment": {
-            "max_total_cost_usd",
-            "planning_spend_to_date_usd",
         },
     }
     unknown_sections = set(config) - set(allowed)
@@ -78,9 +73,7 @@ def load_benchmark_config(path):
         ("runner", "instance_timeout_seconds"),
         ("runner", "termination_grace_seconds"),
         ("runner", "max_retry_after_seconds"),
-        ("guard", "max_instance_cost_usd"),
         ("guard", "max_instance_wall_seconds"),
-        ("experiment", "max_total_cost_usd"),
     ]
     for section, field in required_positive:
         value = (config.get(section) or {}).get(field)
@@ -96,66 +89,11 @@ def load_benchmark_config(path):
     mode = (config.get("guard") or {}).get("mode")
     if mode not in ("off", "report"):
         raise ValueError("guard.mode must be off or report")
-    spend = (config.get("experiment") or {}).get("planning_spend_to_date_usd")
-    if (
-        not isinstance(spend, (int, float))
-        or isinstance(spend, bool)
-        or spend < 0
-    ):
-        raise ValueError(
-            "experiment.planning_spend_to_date_usd must be non-negative"
-        )
     return config
 
 
 def configured(cli_value, config, section, field):
     return cli_value if cli_value is not None else config[section][field]
-
-
-def experiment_budget_report(max_total_cost, spend_at_start, observed_run_cost):
-    planning_total = spend_at_start + observed_run_cost
-    return {
-        "max_total_cost_usd": max_total_cost,
-        "planning_spend_at_start_usd": spend_at_start,
-        "observed_run_cost_usd": observed_run_cost,
-        "planning_total_cost_usd": planning_total,
-        "remaining_usd": max_total_cost - planning_total,
-        "cap_reached": planning_total >= max_total_cost,
-    }
-
-
-def recover_run_cost(run_dir):
-    observed = 0.0
-    accounted_tasks = set()
-    for path in run_dir.glob("*.json"):
-        try:
-            summary = json.loads(path.read_text())
-        except (OSError, ValueError):
-            continue
-        task_id = summary.get("task_id")
-        cost = summary.get("cost_usd")
-        if (
-            isinstance(task_id, str)
-            and isinstance(cost, (int, float))
-            and not isinstance(cost, bool)
-        ):
-            accounted_tasks.add(task_id)
-            observed += cost
-    for path in run_dir.glob("*.bench/confighome/token-debug.log"):
-        task_id = path.parents[1].name.removesuffix(".bench")
-        if task_id in accounted_tasks:
-            continue
-        try:
-            lines = path.read_text().splitlines()
-        except OSError:
-            continue
-        for line in lines:
-            try:
-                cost = json.loads(line).get("cost_usd")
-                observed += float(cost)
-            except (AttributeError, TypeError, ValueError):
-                continue
-    return observed
 
 
 PROMPT_TEMPLATE = """You are working in a checked-out git repository (the current \
@@ -312,14 +250,7 @@ def summarize_tool_traces(summaries, expected):
     }
 
 
-def guard_report(summary, *, cost_limit, wall_limit_seconds):
-    observed_cost = summary.get("cost_usd")
-    cost_would_trigger = (
-        observed_cost >= cost_limit
-        if isinstance(observed_cost, (int, float))
-        and not isinstance(observed_cost, bool)
-        else None
-    )
+def guard_report(summary, *, wall_limit_seconds):
     observed_wall = summary.get("wall_ms")
     wall_limit_ms = wall_limit_seconds * 1000
     wall_would_trigger = (
@@ -330,13 +261,10 @@ def guard_report(summary, *, cost_limit, wall_limit_seconds):
     )
     return {
         "mode": "report",
-        "cost_limit_usd": cost_limit,
         "wall_limit_ms": wall_limit_ms,
-        "cost_observed_usd": observed_cost,
         "wall_observed_ms": observed_wall,
-        "cost_would_trigger": cost_would_trigger,
         "wall_would_trigger": wall_would_trigger,
-        "would_trigger": cost_would_trigger is True or wall_would_trigger is True,
+        "would_trigger": wall_would_trigger is True,
     }
 
 
@@ -354,11 +282,6 @@ def summarize_guard_reports(summaries):
             task_id
             for task_id, guard in guard_rows
             if guard["would_trigger"]
-        ],
-        "cost_would_trigger": [
-            task_id
-            for task_id, guard in guard_rows
-            if guard["cost_would_trigger"] is True
         ],
         "wall_would_trigger": [
             task_id
@@ -436,7 +359,6 @@ def run_instance_docker(
     in_flight_retries,
     max_retry_after,
     guard_mode,
-    max_instance_cost,
     max_instance_wall,
 ):
     iid = inst["instance_id"]
@@ -596,7 +518,6 @@ def run_instance_docker(
     data["guard"] = (
         guard_report(
             data,
-            cost_limit=max_instance_cost,
             wall_limit_seconds=max_instance_wall,
         )
         if guard_mode == "report"
@@ -690,7 +611,7 @@ def main():
         "--benchmark-config",
         type=pathlib.Path,
         default=BENCHMARK_CONFIG,
-        help="tracked runner, guard, and experiment budget configuration",
+        help="tracked runner and guard configuration",
     )
     ap.add_argument("--filter", default="", help="instance_id prefix filter")
     ap.add_argument(
@@ -725,28 +646,10 @@ def main():
         help="annotate threshold crossings without stopping (report) or disable",
     )
     ap.add_argument(
-        "--max-instance-cost",
-        type=float,
-        default=None,
-        help="report-only per-instance cost threshold in USD",
-    )
-    ap.add_argument(
         "--max-instance-wall",
         type=int,
         default=None,
         help="report-only per-instance total wall threshold in seconds",
-    )
-    ap.add_argument(
-        "--max-experiment-cost",
-        type=float,
-        default=None,
-        help="total experiment planning cap in USD",
-    )
-    ap.add_argument(
-        "--planning-spend-to-date",
-        type=float,
-        default=None,
-        help="known spend plus explicit reserves before this run",
     )
     ap.add_argument("--keep", action="store_true", help="keep worktrees after run")
     ap.add_argument(
@@ -789,29 +692,11 @@ def main():
         "guard",
         "mode",
     )
-    args.max_instance_cost = float(configured(
-        args.max_instance_cost,
-        benchmark_config,
-        "guard",
-        "max_instance_cost_usd",
-    ))
     args.max_instance_wall = int(configured(
         args.max_instance_wall,
         benchmark_config,
         "guard",
         "max_instance_wall_seconds",
-    ))
-    args.max_experiment_cost = float(configured(
-        args.max_experiment_cost,
-        benchmark_config,
-        "experiment",
-        "max_total_cost_usd",
-    ))
-    args.planning_spend_to_date = float(configured(
-        args.planning_spend_to_date,
-        benchmark_config,
-        "experiment",
-        "planning_spend_to_date_usd",
     ))
     if args.timeout <= 0:
         ap.error("--timeout must be positive")
@@ -822,16 +707,10 @@ def main():
     if args.max_retry_after <= 0:
         ap.error("--max-retry-after must be positive")
     if args.guard_mode == "report":
-        if args.max_instance_cost <= 0:
-            ap.error("--guard-mode=report requires positive --max-instance-cost")
         if args.max_instance_wall <= 0:
             ap.error("--guard-mode=report requires positive --max-instance-wall")
         if not args.docker:
             ap.error("--guard-mode=report currently requires --docker")
-    if args.max_experiment_cost <= 0:
-        ap.error("--max-experiment-cost must be positive")
-    if args.planning_spend_to_date < 0:
-        ap.error("--planning-spend-to-date must be non-negative")
 
     if not INSTANCES.exists():
         sys.exit("instances.jsonl missing — run fetch_dataset.py first")
@@ -881,37 +760,11 @@ def main():
     bench_env = make_bench_env(src_env)
     print(f"=== daimonos swe-bench runner ===\nModel: {model}\nRun dir: {run_dir}")
     print(f"Instances: {len(instances)}\n")
-    initial_budget = experiment_budget_report(
-        args.max_experiment_cost,
-        args.planning_spend_to_date,
-        0,
-    )
-    print(f"Experiment budget: {initial_budget}")
-
     preds_path = run_dir / "preds.jsonl"
-    observed_run_cost = 0.0
     completed_instances = []
     try:
         with preds_path.open("w") as preds:
             for inst in instances:
-                current_budget = experiment_budget_report(
-                    args.max_experiment_cost,
-                    args.planning_spend_to_date,
-                    observed_run_cost,
-                )
-                if current_budget["cap_reached"]:
-                    print(
-                        "       STOP: configured experiment cost cap reached "
-                        f"before {inst['instance_id']}"
-                    )
-                    break
-                if current_budget["remaining_usd"] < args.max_instance_cost:
-                    print(
-                        "       STOP: remaining experiment budget is below "
-                        "the configured per-instance cost reserve before "
-                        f"{inst['instance_id']}"
-                    )
-                    break
                 if args.docker:
                     patch = run_instance_docker(
                         inst,
@@ -924,7 +777,6 @@ def main():
                         args.in_flight_retries,
                         args.max_retry_after,
                         args.guard_mode,
-                        args.max_instance_cost,
                         args.max_instance_wall,
                     )
                 else:
@@ -944,32 +796,17 @@ def main():
                 }) + "\n")
                 preds.flush()
                 completed_instances.append(inst)
-                summary = json.loads(
-                    (run_dir / f"{inst['instance_id']}.json").read_text()
-                )
-                cost = summary.get("cost_usd")
-                if (
-                    isinstance(cost, (int, float))
-                    and not isinstance(cost, bool)
-                ):
-                    observed_run_cost += cost
     finally:
-        observed_run_cost = recover_run_cost(run_dir)
-        budget_summary = experiment_budget_report(
-            args.max_experiment_cost,
-            args.planning_spend_to_date,
-            observed_run_cost,
-        )
-        budget_summary.update({
+        run_summary = {
             "config_file": str(args.benchmark_config),
             "selected_instances": len(instances),
             "completed_instances": len(completed_instances),
             "unstarted_instances": len(instances) - len(completed_instances),
-        })
-        (run_dir / "experiment-budget-summary.json").write_text(
-            json.dumps(budget_summary, indent=2) + "\n"
+        }
+        (run_dir / "experiment-run-summary.json").write_text(
+            json.dumps(run_summary, indent=2) + "\n"
         )
-        print(f"Experiment budget final: {budget_summary}")
+        print(f"Experiment run: {run_summary}")
         bench_env.unlink(missing_ok=True)
 
     if args.docker:
@@ -989,7 +826,6 @@ def main():
             guard_summary = summarize_guard_reports(summaries)
             guard_summary.update({
                 "mode": "report",
-                "cost_limit_usd": args.max_instance_cost,
                 "wall_limit_ms": args.max_instance_wall * 1000,
             })
             (run_dir / "guard-summary.json").write_text(

@@ -22,9 +22,9 @@ use std::task::{Context as TaskContext, Poll};
 
 use agent_client_protocol::schema::v1::{
     AgentCapabilities, AvailableCommand, AvailableCommandInput, AvailableCommandsUpdate,
-    CancelNotification, ContentBlock as AcpContentBlock, ContentChunk, Cost as AcpCost,
-    DeleteSessionRequest, DeleteSessionResponse, Diff as AcpDiff, EmbeddedResourceResource,
-    ImageContent, InitializeRequest, InitializeResponse, ListSessionsRequest, ListSessionsResponse,
+    CancelNotification, ContentBlock as AcpContentBlock, ContentChunk, DeleteSessionRequest,
+    DeleteSessionResponse, Diff as AcpDiff, EmbeddedResourceResource, ImageContent,
+    InitializeRequest, InitializeResponse, ListSessionsRequest, ListSessionsResponse,
     LoadSessionRequest, LoadSessionResponse, McpCapabilities, McpServer, Meta, NewSessionRequest,
     NewSessionResponse, PermissionOption, PermissionOptionKind, Plan as AcpPlan,
     PlanEntry as AcpPlanEntry, PlanEntryPriority as AcpPlanPriority,
@@ -557,7 +557,7 @@ fn builtin_commands() -> Vec<AvailableCommand> {
             "clear",
             "Reset conversation history; cumulative usage is kept",
         ),
-        AvailableCommand::new("usage", "Show cumulative token usage and cost"),
+        AvailableCommand::new("usage", "Show cumulative token usage"),
         AvailableCommand::new("help", "Show available Daimonos commands"),
     ]
 }
@@ -667,12 +667,8 @@ fn run_acp_command(command: AcpCommand, session: &mut AgentSession) -> String {
         AcpCommand::Usage => {
             let usage = session.total_usage();
             format!(
-                "input={} output={} cache_read={} cache_write={} cost=${:.4}",
-                usage.input,
-                usage.output,
-                usage.cache_read,
-                usage.cache_write,
-                usage.cost.total_usd
+                "input={} output={} cache_read={} cache_write={}",
+                usage.input, usage.output, usage.cache_read, usage.cache_write
             )
         }
         AcpCommand::Help => ACP_HELP_TEXT.to_string(),
@@ -1487,24 +1483,19 @@ fn emit_usage_update(
     session_id: &SessionId,
     context_window: Option<u64>,
     last_call_usage: &Usage,
-    cumulative_cost_usd: f64,
 ) {
-    let Some(update) = usage_update(context_window, last_call_usage, cumulative_cost_usd) else {
+    let Some(update) = usage_update(context_window, last_call_usage) else {
         return;
     };
     send_notification(cx, session_id, SessionUpdate::UsageUpdate(update));
 }
 
-fn usage_update(
-    context_window: Option<u64>,
-    last_call_usage: &Usage,
-    cumulative_cost_usd: f64,
-) -> Option<UsageUpdate> {
+fn usage_update(context_window: Option<u64>, last_call_usage: &Usage) -> Option<UsageUpdate> {
     let context_window = context_window?;
     let used = last_call_usage
         .prompt_tokens()
         .saturating_add(last_call_usage.output);
-    Some(UsageUpdate::new(used, context_window).cost(AcpCost::new(cumulative_cost_usd, "USD")))
+    Some(UsageUpdate::new(used, context_window))
 }
 
 /// Build the single model-picker config option (vikunja #960): a `Select`
@@ -2272,7 +2263,6 @@ async fn run_prompt_turn(
                 session_id,
                 execution.context_window,
                 &turn.last_call_usage,
-                execution.cumulative_cost_usd,
             );
             // A turn that completes with `Aborted` was terminated by the
             // after-tool-call policy hook, not the client (ADR-006 D5).
@@ -2330,7 +2320,6 @@ async fn run_retry_turn(
         Some(_) => (None, agent_session.finalize_cancelled_turn(true)),
         None => (None, agent_session.finalize_cancelled_turn(false)),
     };
-    let cumulative_cost_usd = agent_session.total_usage().cost.total_usd;
     if cancelled_kind.is_some() {
         // The retry path runs the same provider/tool loop as a prompt and must
         // perform the same pre-terminal cleanup when that future is dropped.
@@ -2352,13 +2341,7 @@ async fn run_retry_turn(
             } else {
                 outcomes.push(retry_outcome);
             }
-            emit_usage_update(
-                cx,
-                session_id,
-                context_window,
-                &turn.last_call_usage,
-                cumulative_cost_usd,
-            );
+            emit_usage_update(cx, session_id, context_window, &turn.last_call_usage);
             (map_stop_reason(turn.stop_reason), true)
         }
         Some(Err(error)) => return Err(error),
@@ -9068,10 +9051,10 @@ mod tests {
             cache_write: 20,
             ..Usage::default()
         };
-        let update = usage_update(Some(1_000_000), &usage, 1.25).expect("usage update");
+        let update = usage_update(Some(1_000_000), &usage).expect("usage update");
         assert_eq!(update.used, 160);
         assert_eq!(update.size, 1_000_000);
-        assert!(usage_update(None, &usage, 1.25).is_none());
+        assert!(usage_update(None, &usage).is_none());
     }
 
     #[test]

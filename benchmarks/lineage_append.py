@@ -3,7 +3,7 @@
 
 Reads the per-task summary JSONs a bench run wrote under results/<run-dir>/,
 aggregates them into the same metric keys the existing full_suite stages use
-(mean_total_tokens / mean_cost_usd / mean_wall_ms / correct_task_runs, plus a
+(mean_total_tokens / mean_wall_ms / correct_task_runs, plus a
 few optional cache/output means when present), stamps the binary sha256 and git
 commit, and appends the stage to the lineage file.
 
@@ -80,7 +80,7 @@ def num(v):
 
 def aggregate(run_dirs):
     """Return (metrics_dict, task_ids, model_slug, n_runs)."""
-    per_run_tokens, per_run_cost, per_run_wall = [], [], []
+    per_run_tokens, per_run_wall = [], []
     per_run_output, per_run_cache_read, per_run_cache_write, per_run_prompt = [], [], [], []
     per_run_llm_calls = []
     correct_task_runs = 0
@@ -93,8 +93,8 @@ def aggregate(run_dirs):
             print(f"warning: no task summaries in {rd}", file=sys.stderr)
             continue
         used += 1
-        tok = cost = wall = out = cr = cw = prm = llm = 0.0
-        have_cost = have_cache = have_prompt = have_llm = False
+        tok = wall = out = cr = cw = prm = llm = 0.0
+        have_cache = have_prompt = have_llm = False
         for s in summaries:
             task_ids.add(s["task_id"])
             m = s.get("model_slug") or s.get("model")
@@ -105,15 +105,11 @@ def aggregate(run_dirs):
             # Per-task summary keys are written by extract_tokens.py / the bench
             # runners: fresh input is `input` (a `prompt_tokens` alias may also
             # be present), model output is `output`, plus `cache_read`,
-            # `cache_write`, `total_tokens`, `cost_usd`, `wall_ms`, `llm_calls`.
+            # `cache_write`, `total_tokens`, `wall_ms`, `llm_calls`.
             # Stored metric names differ intentionally (e.g. `mean_fresh_input_tokens`).
             tok += num(s.get("total_tokens")) or 0
             wall += num(s.get("wall_ms")) or 0
             out += num(s.get("output")) or 0
-            c = num(s.get("cost_usd"))
-            if c is not None:
-                cost += c
-                have_cost = True
             crv, cwv = num(s.get("cache_read")), num(s.get("cache_write"))
             if crv is not None or cwv is not None:
                 cr += crv or 0
@@ -130,8 +126,6 @@ def aggregate(run_dirs):
         per_run_tokens.append(tok)
         per_run_wall.append(wall)
         per_run_output.append(out)
-        if have_cost:
-            per_run_cost.append(cost)
         if have_cache:
             per_run_cache_read.append(cr)
             per_run_cache_write.append(cw)
@@ -156,8 +150,6 @@ def aggregate(run_dirs):
         metrics["mean_output_tokens"] = [mean(per_run_output), "tokens"]
     if per_run_llm_calls:
         metrics["mean_llm_calls"] = [mean(per_run_llm_calls), "count"]
-    if per_run_cost:
-        metrics["mean_cost_usd"] = [mean(per_run_cost), "usd"]
     if per_run_wall:
         metrics["mean_wall_ms"] = [mean(per_run_wall), "milliseconds"]
     metrics["correct_task_runs"] = [correct_task_runs, "count"]

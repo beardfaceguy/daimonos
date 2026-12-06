@@ -12,7 +12,7 @@ use crate::mcp_bridge::REMOTE_TOOL_PREFIX;
 use crate::observability::ToolOutcome;
 use crate::protocol::Response;
 use crate::providers::{
-    CompleteOpts, ContentBlock, Context, Cost, LlmProvider, Message, Role, StopReason, StreamEvent,
+    CompleteOpts, ContentBlock, Context, LlmProvider, Message, Role, StopReason, StreamEvent,
     ThinkingLevel, ToolSchema, Usage,
 };
 use crate::session::Session;
@@ -401,13 +401,6 @@ pub fn accumulate_usage(acc: Usage, turn: Usage) -> Usage {
         thinking_bytes: acc.thinking_bytes.saturating_add(turn.thinking_bytes),
         cache_read: acc.cache_read + turn.cache_read,
         cache_write: acc.cache_write + turn.cache_write,
-        cost: Cost {
-            input_usd: acc.cost.input_usd + turn.cost.input_usd,
-            output_usd: acc.cost.output_usd + turn.cost.output_usd,
-            cache_read_usd: acc.cost.cache_read_usd + turn.cost.cache_read_usd,
-            cache_write_usd: acc.cost.cache_write_usd + turn.cost.cache_write_usd,
-            total_usd: acc.cost.total_usd + turn.cost.total_usd,
-        },
     }
 }
 
@@ -508,10 +501,6 @@ fn token_log_line(
         "thinking_bytes": usage.thinking_bytes,
         "cache_read": usage.cache_read,
         "cache_write": usage.cache_write,
-        // Fixed-decimal string, not a bare f64: serde_json renders small floats
-        // in scientific notation (e.g. 3e-6), which is diff-unfriendly and awkward
-        // to parse. Six decimals = microdollar precision, enough for per-call cost.
-        "cost_usd": format!("{:.6}", usage.cost.total_usd),
     });
     if let Some(metadata) = metadata {
         line["schema_version"] = serde_json::json!(2);
@@ -4421,10 +4410,6 @@ mod tests {
         let malformed_usage = Usage {
             input: 200,
             output: 30,
-            cost: Cost {
-                total_usd: 0.0123,
-                ..Cost::default()
-            },
             ..Usage::default()
         };
         let provider = MockProvider::new(vec![
@@ -4458,7 +4443,6 @@ mod tests {
         assert_eq!(result.messages.len(), 1);
         assert_eq!(result.messages[0].role, Role::User);
         assert_eq!(result.usage.input, 200);
-        assert!((result.usage.cost.total_usd - 0.0123).abs() < f64::EPSILON);
         assert_eq!(
             provider.responses.lock().unwrap().len(),
             1,
@@ -6481,10 +6465,6 @@ mod tests {
             thinking_bytes: 17,
             cache_read: 3,
             cache_write: 7,
-            cost: Cost {
-                total_usd: 0.0012,
-                ..Cost::default()
-            },
         };
         let composition = crate::context_metrics::ContextComposition {
             messages: 3,
@@ -6514,7 +6494,6 @@ mod tests {
         assert_eq!(parsed["thinking_bytes"], 17);
         assert_eq!(parsed["cache_read"], 3);
         assert_eq!(parsed["cache_write"], 7);
-        assert_eq!(parsed["cost_usd"], "0.001200");
         assert_eq!(parsed["schema_version"], 2);
         assert_eq!(parsed["generation_kind"], "agent");
         assert_eq!(parsed["ordinal"], 4);
@@ -6692,27 +6671,36 @@ mod tests {
         assert_eq!(total.output, 125);
     }
 
+    /// ADR-041: no cost is accumulated, but every token field must still sum.
     #[test]
-    fn accumulate_sums_cost() {
+    fn accumulate_sums_every_token_field() {
         let a = Usage {
-            cost: Cost {
-                input_usd: 1.0,
-                total_usd: 1.5,
-                ..Cost::default()
-            },
+            input: 1,
+            output: 2,
+            thinking_bytes: 3,
+            cache_read: 4,
+            cache_write: 5,
             ..Usage::default()
         };
         let b = Usage {
-            cost: Cost {
-                input_usd: 2.0,
-                total_usd: 3.0,
-                ..Cost::default()
-            },
+            input: 10,
+            output: 20,
+            thinking_bytes: 30,
+            cache_read: 40,
+            cache_write: 50,
             ..Usage::default()
         };
         let total = accumulate_usage(a, b);
-        assert!((total.cost.input_usd - 3.0).abs() < 1e-9);
-        assert!((total.cost.total_usd - 4.5).abs() < 1e-9);
+        assert_eq!(
+            (
+                total.input,
+                total.output,
+                total.thinking_bytes,
+                total.cache_read,
+                total.cache_write
+            ),
+            (11, 22, 33, 44, 55)
+        );
     }
 
     #[test]

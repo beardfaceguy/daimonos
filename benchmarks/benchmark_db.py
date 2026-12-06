@@ -43,7 +43,6 @@ CREATE TABLE IF NOT EXISTS benchmark_runs (
     cache_read_tokens REAL NOT NULL,
     output_tokens REAL NOT NULL,
     llm_calls REAL NOT NULL,
-    cost_usd REAL,
     wall_ms REAL NOT NULL,
     correct_tasks INTEGER NOT NULL
 );
@@ -65,7 +64,6 @@ CREATE TABLE IF NOT EXISTS task_results (
     cache_read_tokens REAL NOT NULL,
     output_tokens REAL NOT NULL,
     llm_calls REAL NOT NULL,
-    cost_usd REAL,
     wall_ms REAL NOT NULL,
     correct INTEGER,
     checks_passed INTEGER,
@@ -124,6 +122,14 @@ def connect(path):
     finally:
         os.umask(old_umask)
     connection.executescript(SCHEMA)
+    # ADR-041: cost is not reported. Drop the column from databases written
+    # before that decision. Idempotent: a table that never had it, or already
+    # lost it, raises OperationalError, which is the success case here.
+    for table in ("benchmark_runs", "task_results"):
+        try:
+            connection.execute(f"ALTER TABLE {table} DROP COLUMN cost_usd")
+        except sqlite3.OperationalError:
+            pass
     connection.execute("PRAGMA foreign_keys = ON")
     connection.commit()
     os.chmod(path, 0o600)
@@ -207,12 +213,6 @@ def sync_run(connection, run_id, results_dir):
         raise ValueError(
             f"run {run_id} has non-passing task summaries: {', '.join(unverified)}"
         )
-    costs = [summary.get("cost_usd") for summary in summaries]
-    cost = (
-        sum(float(value) for value in costs)
-        if all(value is not None for value in costs)
-        else None
-    )
     run_dir_identifier = run_id
     run_values = [
         min((summary.get("started_at") or "" for summary in summaries), default=""),
@@ -225,7 +225,6 @@ def sync_run(connection, run_id, results_dir):
         sum(numeric(summary, "cache_read") for summary in summaries),
         sum(numeric(summary, "output") for summary in summaries),
         sum(numeric(summary, "llm_calls") for summary in summaries),
-        cost,
         sum(numeric(summary, "wall_ms") for summary in summaries),
         sum(summary.get("correct") is True for summary in summaries),
     ]
@@ -234,9 +233,9 @@ def sync_run(connection, run_id, results_dir):
         INSERT OR IGNORE INTO benchmark_runs
             (id, run_dir, started_at, ended_at, task_count, total_tokens,
              prompt_tokens, fresh_input_tokens, cache_write_tokens,
-             cache_read_tokens, output_tokens, llm_calls, cost_usd, wall_ms,
+             cache_read_tokens, output_tokens, llm_calls, wall_ms,
              correct_tasks)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         [run_id, run_dir_identifier, *run_values],
     )
@@ -244,7 +243,7 @@ def sync_run(connection, run_id, results_dir):
         """
         SELECT run_dir, started_at, ended_at, task_count, total_tokens,
                prompt_tokens, fresh_input_tokens, cache_write_tokens,
-               cache_read_tokens, output_tokens, llm_calls, cost_usd, wall_ms,
+               cache_read_tokens, output_tokens, llm_calls, wall_ms,
                correct_tasks
         FROM benchmark_runs
         WHERE id = ?
@@ -265,9 +264,9 @@ def sync_run(connection, run_id, results_dir):
             INSERT OR IGNORE INTO task_results
                 (run_id, task_id, task_name, total_tokens, prompt_tokens,
                  fresh_input_tokens, cache_write_tokens, cache_read_tokens,
-                 output_tokens, llm_calls, cost_usd, wall_ms, correct,
+                 output_tokens, llm_calls, wall_ms, correct,
                  checks_passed, checks_total, context_components_json, raw_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 run_id,
@@ -280,7 +279,6 @@ def sync_run(connection, run_id, results_dir):
                 numeric(summary, "cache_read"),
                 numeric(summary, "output"),
                 numeric(summary, "llm_calls"),
-                summary.get("cost_usd"),
                 numeric(summary, "wall_ms"),
                 summary.get("correct"),
                 summary.get("checks_passed"),
@@ -401,7 +399,7 @@ def stage_task_ids(connection, stage_id):
 def stage_results(connection, stage_id, task_ids):
     rows = connection.execute(
         """
-        SELECT tr.run_id, tr.task_id, tr.total_tokens, tr.cost_usd, tr.wall_ms
+        SELECT tr.run_id, tr.task_id, tr.total_tokens, tr.wall_ms
         FROM task_results tr
         JOIN stage_runs sr ON sr.run_id = tr.run_id
         WHERE sr.stage_id = ?
@@ -413,17 +411,15 @@ def stage_results(connection, stage_id, task_ids):
         rows = [row for row in rows if row[1] in allowed]
     by_run = defaultdict(list)
     by_task = defaultdict(list)
-    for run_id, task_id, tokens, cost, wall in rows:
-        by_run[run_id].append((tokens, cost, wall))
-        by_task[task_id].append((tokens, cost, wall))
+    for run_id, task_id, tokens, wall in rows:
+        by_run[run_id].append((tokens, wall))
+        by_task[task_id].append((tokens, wall))
     run_totals = []
     for values in by_run.values():
-        costs = [value[1] for value in values]
         run_totals.append(
             (
                 sum(value[0] for value in values),
-                sum(costs) if all(cost is not None for cost in costs) else None,
-                sum(value[2] for value in values),
+                sum(value[1] for value in values),
             )
         )
     return run_totals, by_task
@@ -482,23 +478,12 @@ def compare_stages(connection, baseline_id, candidate_id):
         candidate_values = candidate_by_task.get(task_id, [])
         baseline_value = mean([value[0] for value in baseline_values])
         candidate_value = mean([value[0] for value in candidate_values])
-        baseline_cost = mean(
-            [value[1] for value in baseline_values if value[1] is not None]
-        )
-        candidate_cost = mean(
-            [value[1] for value in candidate_values if value[1] is not None]
-        )
-        baseline_wall = mean([value[2] for value in baseline_values])
-        candidate_wall = mean([value[2] for value in candidate_values])
+        baseline_wall = mean([value[1] for value in baseline_values])
+        candidate_wall = mean([value[1] for value in candidate_values])
         per_task[task_id] = {
             "baseline": baseline_value,
             "candidate": candidate_value,
             "delta_pct": delta(baseline_value, candidate_value),
-            "cost_usd": {
-                "baseline": baseline_cost,
-                "candidate": candidate_cost,
-                "delta_pct": delta(baseline_cost, candidate_cost),
-            },
             "wall_ms": {
                 "baseline": baseline_wall,
                 "candidate": candidate_wall,
@@ -510,8 +495,7 @@ def compare_stages(connection, baseline_id, candidate_id):
         "candidate_stage": candidate_id,
         "scope_fingerprint": baseline_scope,
         "total_tokens": metric(0),
-        "cost_usd": metric(1),
-        "wall_ms": metric(2),
+        "wall_ms": metric(1),
         "per_task": per_task,
     }
 
@@ -554,7 +538,6 @@ def main(argv=None):
                     print(
                         f"{args.baseline} -> {args.candidate}: "
                         f"tokens {formatted_delta('total_tokens')}, "
-                        f"cost {formatted_delta('cost_usd')}, "
                         f"wall {formatted_delta('wall_ms')}"
                     )
                     for task_id, values in result["per_task"].items():

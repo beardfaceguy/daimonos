@@ -860,12 +860,8 @@ impl TuiSession {
                     }
                     SessionClientOutcome::Usage { usage, .. } => {
                         state.push_system_message(format!(
-                            "input={} output={} cache_read={} cache_write={} cost=${:.4}",
-                            usage.input,
-                            usage.output,
-                            usage.cache_read,
-                            usage.cache_write,
-                            usage.cost_usd_micros as f64 / 1_000_000.0,
+                            "input={} output={} cache_read={} cache_write={}",
+                            usage.input, usage.output, usage.cache_read, usage.cache_write,
                         ));
                     }
                     SessionClientOutcome::SessionList {
@@ -2637,7 +2633,6 @@ mod tests {
                     thinking_bytes: 0,
                     cache_read: 4,
                     cache_write: 1,
-                    cost_usd_micros: 125_000,
                 },
             })
             .await
@@ -2645,12 +2640,11 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 let _ = session.poll();
-                if session
-                    .state()
-                    .transcript()
-                    .iter()
-                    .any(|entry| entry.text.contains("cost=$0.1250"))
-                {
+                if session.state().transcript().iter().any(|entry| {
+                    entry
+                        .text
+                        .contains("input=10 output=5 cache_read=4 cache_write=1")
+                }) {
                     break;
                 }
                 tokio::task::yield_now().await;

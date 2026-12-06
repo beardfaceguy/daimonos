@@ -2,7 +2,7 @@
 """Aggregate and compare daimonos agent-mode benchmark runs, grouped by model.
 
 Reads the per-task summary JSONs written by `bench-agent.sh` (one dir per run
-under `results/`) and reports correctness-gated token/cost aggregates per model,
+under `results/`) and reports correctness-gated token aggregates per model,
 plus a per-task mean-token table across every run of each model. Because it
 groups by the `model_slug` stamped into each summary, running the suite on
 several models (as they change over time) and pointing this at `results/` gives
@@ -13,14 +13,14 @@ Usage:
 
   tag-substring   Optional: only include run dirs whose name contains it.
 
-Gating: a task counts toward token/cost aggregates unless it errored or its
+Gating: a task counts toward token aggregates unless it errored or its
 machine checks explicitly failed (correct == False). Tasks with no checks
 (correct == None) still count — they produced output, we just can't grade it.
 This stops a model from "winning" on tokens by doing less work and failing.
 
-Cost: taken from each summary's `cost_usd`, which daimonos logs from the
-provider (OpenRouter). No prices are hardcoded here, so this stays correct as
-models and pricing change.
+Unit: tokens. Daimonos does not report a monetary cost — no provider measures
+it — so there is no cost column here (ADR-041). Tokens, call counts and wall
+time are the measured quantities.
 """
 
 import json
@@ -85,7 +85,6 @@ def main():
     correct = defaultdict(int)
     checked = defaultdict(int)
     gated_runs = defaultdict(int)
-    cost_known = defaultdict(lambda: True)
     per_task = defaultdict(lambda: defaultdict(list))  # task_id -> model -> [total]
 
     for s in summaries:
@@ -100,14 +99,6 @@ def main():
         gated_runs[model] += 1
         for fld in TOKEN_FIELDS:
             agg[model][fld] += s.get(fld, 0) or 0
-        c = s.get("cost_usd", None)
-        if c is None:
-            cost_known[model] = False
-        else:
-            try:
-                agg[model]["cost_usd"] += float(c)
-            except (TypeError, ValueError):
-                cost_known[model] = False
         per_task[s["task_id"]][model].append(s.get("total_tokens", 0) or 0)
 
     models = sorted(attempts)
@@ -120,14 +111,12 @@ def main():
         print(f"  {m}: runs={attempts[m]}  gated={gated_runs[m]}  {grade}")
     print()
 
-    hdr = f"{'model':32s} {'gated':>5s} " + " ".join(f"{f:>12s}" for f in TOKEN_FIELDS) + f" {'cost_usd':>10s}"
+    hdr = f"{'model':32s} {'gated':>5s} " + " ".join(f"{f:>12s}" for f in TOKEN_FIELDS)
     print(hdr)
     print("-" * len(hdr))
     for m in models:
         row = f"{m:32s} {gated_runs[m]:>5d} "
         row += " ".join(f"{fmt(int(agg[m][f])):>12s}" for f in TOKEN_FIELDS)
-        cost = f"${agg[m]['cost_usd']:.4f}" if cost_known[m] else "n/a"
-        row += f" {cost:>10s}"
         print(row)
     print()
 

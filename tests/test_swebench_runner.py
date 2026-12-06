@@ -36,28 +36,10 @@ def test_guard_limits_load_from_tracked_benchmark_config():
 
     config = runner.load_benchmark_config(BENCHMARK_CONFIG)
 
-    assert config.keys() == {"runner", "guard", "experiment"}
-    assert config["experiment"]["max_total_cost_usd"] > 0
-    assert config["experiment"]["planning_spend_to_date_usd"] >= 0
-    assert config["guard"]["max_instance_cost_usd"] > 0
+    assert config.keys() == {"runner", "guard"}
     assert config["guard"]["max_instance_wall_seconds"] > 0
     assert config["runner"]["instance_timeout_seconds"] > 0
     assert config["runner"]["termination_grace_seconds"] > 0
-
-
-def test_experiment_budget_reports_remaining_capacity():
-    runner = load_runner()
-
-    report = runner.experiment_budget_report(
-        10.0,
-        3.0,
-        1.0,
-    )
-
-    assert report["max_total_cost_usd"] == 10.0
-    assert report["planning_total_cost_usd"] == 4.0
-    assert report["remaining_usd"] == 6.0
-    assert report["cap_reached"] is False
 
 
 def test_benchmark_config_rejects_unknown_keys(tmp_path):
@@ -67,21 +49,6 @@ def test_benchmark_config_rejects_unknown_keys(tmp_path):
 
     with pytest.raises(ValueError, match="unknown benchmark config section"):
         runner.load_benchmark_config(config)
-
-
-def test_recover_run_cost_includes_partial_logs_without_double_counting(tmp_path):
-    runner = load_runner()
-    (tmp_path / "a.json").write_text(
-        json.dumps({"task_id": "a", "cost_usd": 1.0})
-    )
-    for task_id, cost in (("a", "9.0"), ("b", "0.4")):
-        log = tmp_path / f"{task_id}.bench" / "confighome" / "token-debug.log"
-        log.parent.mkdir(parents=True)
-        log.write_text(json.dumps({"cost_usd": cost}) + "\n")
-
-    cost = runner.recover_run_cost(tmp_path)
-
-    assert cost == pytest.approx(1.4)
 
 
 def test_run_text_replaces_non_utf8_subprocess_output():
@@ -333,23 +300,19 @@ def test_tool_trace_summary_exposes_missing_and_unknown_snapshots():
     }
 
 
-def test_guard_report_marks_cost_without_stopping_the_run():
+def test_guard_report_marks_wall_without_stopping_the_run():
     runner = load_runner()
 
     report = runner.guard_report(
-        {"cost_usd": 2.5, "wall_ms": 250_000, "correct": True},
-        cost_limit=2.0,
+        {"wall_ms": 350_000, "correct": True},
         wall_limit_seconds=300,
     )
 
     assert report == {
         "mode": "report",
-        "cost_limit_usd": 2.0,
         "wall_limit_ms": 300_000,
-        "cost_observed_usd": 2.5,
-        "wall_observed_ms": 250_000,
-        "cost_would_trigger": True,
-        "wall_would_trigger": False,
+        "wall_observed_ms": 350_000,
+        "wall_would_trigger": True,
         "would_trigger": True,
     }
 
@@ -358,12 +321,10 @@ def test_guard_report_accepts_float_wall_at_exact_boundaries():
     runner = load_runner()
 
     report = runner.guard_report(
-        {"cost_usd": 2.0, "wall_ms": 300_000.0},
-        cost_limit=2.0,
+        {"wall_ms": 300_000.0},
         wall_limit_seconds=300,
     )
 
-    assert report["cost_would_trigger"] is True
     assert report["wall_would_trigger"] is True
     assert report["would_trigger"] is True
 
@@ -372,12 +333,10 @@ def test_guard_report_preserves_unknown_observations():
     runner = load_runner()
 
     report = runner.guard_report(
-        {"cost_usd": None, "wall_ms": None},
-        cost_limit=2.0,
+        {"wall_ms": None},
         wall_limit_seconds=300,
     )
 
-    assert report["cost_would_trigger"] is None
     assert report["wall_would_trigger"] is None
     assert report["would_trigger"] is False
 
@@ -391,8 +350,7 @@ def test_guard_summary_exposes_missing_report_coverage():
                 "task_id": "a",
                 "guard": {
                     "would_trigger": True,
-                    "cost_would_trigger": True,
-                    "wall_would_trigger": False,
+                    "wall_would_trigger": True,
                 },
             },
             {"task_id": "b", "guard": None},

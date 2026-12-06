@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{
-    resolve_max_output, CompleteOpts, ContentBlock, Context, Cost, LlmProvider, LlmResponse,
-    Message, Role, StopReason, StreamEvent, ThinkingLevel, Usage,
+    resolve_max_output, CompleteOpts, ContentBlock, Context, LlmProvider, LlmResponse, Message,
+    Role, StopReason, StreamEvent, ThinkingLevel, Usage,
 };
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -185,49 +185,9 @@ struct AnthropicUsage {
     cache_creation_input_tokens: u64,
 }
 
-// --- Pricing ---
-
-struct Pricing {
-    input: f64,
-    output: f64,
-    cache_read: f64,
-    cache_write: f64,
-}
-
-fn pricing_for(model: &str) -> Pricing {
-    if model.starts_with("claude-haiku-4") {
-        Pricing {
-            input: 1.0,
-            output: 5.0,
-            cache_read: 0.1,
-            cache_write: 1.25,
-        }
-    } else if model.starts_with("claude-sonnet-4") {
-        Pricing {
-            input: 3.0,
-            output: 15.0,
-            cache_read: 0.3,
-            cache_write: 3.75,
-        }
-    } else {
-        // Opus 4.x and Fable 5
-        Pricing {
-            input: 5.0,
-            output: 25.0,
-            cache_read: 0.5,
-            cache_write: 6.25,
-        }
-    }
-}
-
 // --- Pure conversion helpers ---
 
-fn map_usage(raw: AnthropicUsage, model: &str) -> Usage {
-    let p = pricing_for(model);
-    let input_usd = raw.input_tokens.unwrap_or_default() as f64 / 1_000_000.0 * p.input;
-    let output_usd = raw.output_tokens as f64 / 1_000_000.0 * p.output;
-    let cache_read_usd = raw.cache_read_input_tokens as f64 / 1_000_000.0 * p.cache_read;
-    let cache_write_usd = raw.cache_creation_input_tokens as f64 / 1_000_000.0 * p.cache_write;
+fn map_usage(raw: AnthropicUsage) -> Usage {
     Usage {
         prompt_reported: raw.input_tokens.is_some(),
         input: raw.input_tokens.unwrap_or_default(),
@@ -236,13 +196,6 @@ fn map_usage(raw: AnthropicUsage, model: &str) -> Usage {
         thinking_bytes: 0,
         cache_read: raw.cache_read_input_tokens,
         cache_write: raw.cache_creation_input_tokens,
-        cost: Cost {
-            input_usd,
-            output_usd,
-            cache_read_usd,
-            cache_write_usd,
-            total_usd: input_usd + output_usd + cache_read_usd + cache_write_usd,
-        },
     }
 }
 
@@ -562,7 +515,7 @@ pub(crate) fn controlled_request(
 }
 
 /// Decode a successful controlled Messages response body.
-pub(crate) fn controlled_decode(body: &str, model: &str) -> LlmResponse {
+pub(crate) fn controlled_decode(body: &str, _model: &str) -> LlmResponse {
     let raw: AnthropicResponse = match serde_json::from_str(body) {
         Ok(r) => r,
         Err(e) => return LlmResponse::error(format!("controlled parse error: {e}")),
@@ -578,7 +531,7 @@ pub(crate) fn controlled_decode(body: &str, model: &str) -> LlmResponse {
         stop_reason: map_stop_reason(raw.stop_reason.as_deref()),
         error_message: None,
         context_overflow: false,
-        usage: map_usage(raw.usage, model),
+        usage: map_usage(raw.usage),
     }
 }
 
@@ -686,7 +639,7 @@ impl StreamState {
         events
     }
 
-    fn finish(self, model: &str) -> LlmResponse {
+    fn finish(self) -> LlmResponse {
         let mut content = Vec::new();
         for block in self.blocks {
             match block {
@@ -716,7 +669,7 @@ impl StreamState {
             }
         }
         let stop_reason = map_stop_reason(self.stop_reason.as_deref());
-        let usage = map_usage(self.usage, model);
+        let usage = map_usage(self.usage);
         LlmResponse {
             retryable: false,
             content,
@@ -842,7 +795,7 @@ impl LlmProvider for AnthropicProvider {
             .flat_map(AnthropicResponseBlock::into_contents)
             .collect();
         let stop_reason = map_stop_reason(raw.stop_reason.as_deref());
-        let usage = map_usage(raw.usage, &opts.model);
+        let usage = map_usage(raw.usage);
 
         LlmResponse {
             retryable: false,
@@ -957,7 +910,7 @@ impl LlmProvider for AnthropicProvider {
             }
         }
 
-        state.finish(&opts.model)
+        state.finish()
     }
 
     async fn context_window(&self, model: &str) -> Option<u64> {
@@ -1065,7 +1018,7 @@ mod tests {
             cache_read_input_tokens: 2_000,
             cache_creation_input_tokens: 100,
         };
-        let u = map_usage(raw, "claude-opus-4-8");
+        let u = map_usage(raw);
         assert_eq!(u.input, 1_000);
         assert_eq!(u.output, 500);
         assert_eq!(u.reasoning_output, None);
@@ -1086,7 +1039,7 @@ mod tests {
             cache_read_input_tokens: 2_000,
             cache_creation_input_tokens: 100,
         };
-        let u = map_usage(raw, "claude-opus-4-8");
+        let u = map_usage(raw);
         assert_eq!(u.prompt_tokens(), 3_100);
     }
 
@@ -1518,56 +1471,32 @@ mod tests {
         assert_eq!(provider.context_window("claude-opus-4-8").await, None);
     }
 
+    /// ADR-041: no cost is derived, but the token mapping must stay exact.
     #[test]
-    fn map_usage_opus_cost_computation() {
-        // Opus 4.8: input $5/M, output $25/M, cache_read $0.5/M, cache_write $6.25/M
+    fn map_usage_maps_every_token_field() {
         let raw = AnthropicUsage {
-            input_tokens: Some(1_000_000),
-            output_tokens: 1_000_000,
-            cache_read_input_tokens: 1_000_000,
-            cache_creation_input_tokens: 1_000_000,
+            input_tokens: Some(11),
+            output_tokens: 22,
+            cache_read_input_tokens: 33,
+            cache_creation_input_tokens: 44,
         };
-        let u = map_usage(raw, "claude-opus-4-8");
-        assert!((u.cost.input_usd - 5.0).abs() < 1e-6);
-        assert!((u.cost.output_usd - 25.0).abs() < 1e-6);
-        assert!((u.cost.cache_read_usd - 0.5).abs() < 1e-6);
-        assert!((u.cost.cache_write_usd - 6.25).abs() < 1e-6);
-        assert!((u.cost.total_usd - 36.75).abs() < 1e-6);
+        let u = map_usage(raw);
+        assert_eq!(
+            (u.input, u.output, u.cache_read, u.cache_write),
+            (11, 22, 33, 44)
+        );
+        assert!(u.prompt_reported);
+        assert_eq!(u.reasoning_output, None);
     }
 
     #[test]
-    fn map_usage_sonnet_cost_computation() {
-        // Sonnet 4.6: input $3/M, output $15/M
-        let raw = AnthropicUsage {
-            input_tokens: Some(1_000_000),
-            output_tokens: 1_000_000,
-            cache_read_input_tokens: 0,
-            cache_creation_input_tokens: 0,
-        };
-        let u = map_usage(raw, "claude-sonnet-4-6");
-        assert!((u.cost.input_usd - 3.0).abs() < 1e-6);
-        assert!((u.cost.output_usd - 15.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn map_usage_haiku_cost_computation() {
-        let raw = AnthropicUsage {
-            input_tokens: Some(1_000_000),
-            output_tokens: 1_000_000,
-            cache_read_input_tokens: 0,
-            cache_creation_input_tokens: 0,
-        };
-        let u = map_usage(raw, "claude-haiku-4-5");
-        assert!((u.cost.input_usd - 1.0).abs() < 1e-6);
-        assert!((u.cost.output_usd - 5.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn map_usage_zero_tokens_zero_cost() {
-        let raw = AnthropicUsage::default();
-        let u = map_usage(raw, "claude-opus-4-8");
+    fn map_usage_zero_tokens() {
+        let u = map_usage(AnthropicUsage::default());
         assert_eq!(u.input, 0);
-        assert_eq!(u.cost.total_usd, 0.0);
+        assert!(
+            !u.prompt_reported,
+            "an absent input_tokens is not a reported zero"
+        );
     }
 
     // --- build_request ---
@@ -2264,7 +2193,7 @@ mod tests {
         assert_eq!(e2, vec![StreamEvent::TextDelta("lo".to_string())]);
         state.on_data(&json!({"type": "content_block_stop", "index": 0}));
         state.on_data(&json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}}));
-        let resp = state.finish("claude-haiku-4-5");
+        let resp = state.finish();
         assert!(matches!(&resp.content[0], ContentBlock::Text(t) if t == "hello"));
         assert_eq!(resp.stop_reason, StopReason::EndTurn);
         assert_eq!(resp.usage.input, 10);
@@ -2283,7 +2212,7 @@ mod tests {
         state.on_data(
             &json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {}}),
         );
-        let resp = state.finish("claude-haiku-4-5");
+        let resp = state.finish();
         assert!(matches!(&resp.content[0], ContentBlock::Thinking(t) if t == "reasoning..."));
     }
 
@@ -2319,7 +2248,7 @@ mod tests {
             &json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {}}),
         );
 
-        let response = state.finish("claude-opus-5");
+        let response = state.finish();
         let ctx = Context {
             messages: vec![
                 Message {
@@ -2364,7 +2293,7 @@ mod tests {
         state.on_data(
             &json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {}}),
         );
-        let resp = state.finish("claude-haiku-4-5");
+        let resp = state.finish();
         assert!(matches!(
             &resp.content[0],
             ContentBlock::ToolCall { id, name, input } if id == "toolu_1" && name == "read_file" && input["path"] == "a.txt"
@@ -2386,7 +2315,7 @@ mod tests {
         state.on_data(
             &json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {}}),
         );
-        let resp = state.finish("claude-haiku-4-5");
+        let resp = state.finish();
         assert_eq!(resp.content.len(), 2);
         assert!(matches!(&resp.content[0], ContentBlock::Text(t) if t == "checking"));
         assert!(matches!(&resp.content[1], ContentBlock::ToolCall { name, .. } if name == "exec"));
@@ -2399,7 +2328,7 @@ mod tests {
         state.on_data(
             &json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {}}),
         );
-        let resp = state.finish("claude-haiku-4-5");
+        let resp = state.finish();
         assert!(
             resp.content.is_empty(),
             "an empty text block should not appear in content"

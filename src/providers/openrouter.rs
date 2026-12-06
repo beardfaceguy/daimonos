@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::providers::{
-    resolve_max_output, CompleteOpts, ContentBlock, Context, Cost, LlmProvider, LlmResponse,
-    Message, Role, StopReason, StreamEvent, ThinkingLevel, ToolSchema, Usage,
+    resolve_max_output, CompleteOpts, ContentBlock, Context, LlmProvider, LlmResponse, Message,
+    Role, StopReason, StreamEvent, ThinkingLevel, ToolSchema, Usage,
 };
 
 /// `ContentBlock::ProviderState` owner tag for OpenRouter `reasoning_details`.
@@ -831,17 +831,6 @@ fn parse_usage(usage: &Value) -> Usage {
         thinking_bytes: 0,
         cache_read,
         cache_write,
-        // OpenRouter reports the total account charge in the final usage frame
-        // for both streaming and non-streaming responses. It does not split
-        // that charge into our neutral input/output/cache buckets, so preserve
-        // the authoritative total and leave those optional components at zero.
-        cost: Cost {
-            total_usd: usage["cost"]
-                .as_f64()
-                .filter(|cost| cost.is_finite() && *cost >= 0.0)
-                .unwrap_or(0.0),
-            ..Cost::default()
-        },
     }
 }
 
@@ -1567,8 +1556,7 @@ mod tests {
             }],
             "usage": {
                 "prompt_tokens": 200,
-                "completion_tokens": 30,
-                "cost": 0.0123
+                "completion_tokens": 30
             }
         });
 
@@ -1582,7 +1570,6 @@ mod tests {
         assert!(response.content.is_empty());
         assert!(!response.retryable);
         assert_eq!(response.usage.input, 200);
-        assert!((response.usage.cost.total_usd - 0.0123).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -1633,8 +1620,7 @@ mod tests {
                 "prompt_tokens": 194,
                 "completion_tokens": 50,
                 "prompt_tokens_details": {"cached_tokens": 30, "cache_write_tokens": 20},
-                "completion_tokens_details": {"reasoning_tokens": 0},
-                "cost": 0.0015
+                "completion_tokens_details": {"reasoning_tokens": 0}
             }
         });
         let resp = parse_response(&body);
@@ -1646,7 +1632,6 @@ mod tests {
         assert_eq!(resp.usage.reasoning_output, Some(0));
         assert_eq!(resp.usage.cache_read, 30);
         assert_eq!(resp.usage.cache_write, 20);
-        assert!((resp.usage.cost.total_usd - 0.0015).abs() < f64::EPSILON);
         assert_eq!(
             resp.usage.prompt_tokens(),
             194,
@@ -1816,7 +1801,6 @@ mod tests {
         assert_eq!(resp.usage.output, 0);
         assert_eq!(resp.usage.cache_read, 0);
         assert_eq!(resp.usage.cache_write, 0);
-        assert_eq!(resp.usage.cost.total_usd, 0.0);
     }
 
     // --- map_finish_reason ---
@@ -1846,13 +1830,12 @@ mod tests {
             .on_chunk(&json!({"choices": [{"delta": {"content": "lo"}, "finish_reason": null}]}));
         assert_eq!(e1, vec![StreamEvent::TextDelta("hel".to_string())]);
         assert_eq!(e2, vec![StreamEvent::TextDelta("lo".to_string())]);
-        state.on_chunk(&json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.00042}}));
+        state.on_chunk(&json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}));
         let resp = state.finish();
         assert!(matches!(&resp.content[0], ContentBlock::Text(t) if t == "hello"));
         assert_eq!(resp.stop_reason, StopReason::EndTurn);
         assert_eq!(resp.usage.input, 10);
         assert_eq!(resp.usage.output, 2);
-        assert!((resp.usage.cost.total_usd - 0.00042).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -1865,8 +1848,7 @@ mod tests {
             }],
             "usage": {
                 "prompt_tokens": 200,
-                "completion_tokens": 30,
-                "cost": 0.0123
+                "completion_tokens": 30
             }
         }));
 
@@ -1880,7 +1862,6 @@ mod tests {
         assert!(response.content.is_empty());
         assert!(!response.retryable);
         assert_eq!(response.usage.input, 200);
-        assert!((response.usage.cost.total_usd - 0.0123).abs() < f64::EPSILON);
     }
 
     #[test]

@@ -15,7 +15,6 @@ def main():
         type=pathlib.Path,
         default=run_agent.BENCHMARK_CONFIG,
     )
-    parser.add_argument("--cost-limit", type=float, default=None)
     parser.add_argument("--wall-limit", type=int, default=None)
     parser.add_argument(
         "--evaluator-report",
@@ -29,20 +28,12 @@ def main():
         config = run_agent.load_benchmark_config(args.benchmark_config)
     except (OSError, ValueError) as error:
         parser.error(f"invalid benchmark config: {error}")
-    args.cost_limit = float(run_agent.configured(
-        args.cost_limit,
-        config,
-        "guard",
-        "max_instance_cost_usd",
-    ))
     args.wall_limit = int(run_agent.configured(
         args.wall_limit,
         config,
         "guard",
         "max_instance_wall_seconds",
     ))
-    if args.cost_limit <= 0:
-        parser.error("--cost-limit must be positive")
     if args.wall_limit <= 0:
         parser.error("--wall-limit must be positive")
 
@@ -81,7 +72,6 @@ def main():
     reports = {
         task_id: run_agent.guard_report(
             row,
-            cost_limit=args.cost_limit,
             wall_limit_seconds=args.wall_limit,
         )
         for task_id, row in rows.items()
@@ -90,21 +80,9 @@ def main():
         task_id for task_id, report in reports.items() if report["would_trigger"]
     )
     output = {
-        "cost_limit_usd": args.cost_limit,
         "wall_limit_ms": args.wall_limit * 1000,
         "instances": len(rows),
-        "observed_cost_usd": sum(
-            row["cost_usd"]
-            for row in rows.values()
-            if isinstance(row.get("cost_usd"), (int, float))
-            and not isinstance(row["cost_usd"], bool)
-        ),
         "would_trigger": triggered,
-        "cost_would_trigger": sorted(
-            task_id
-            for task_id, report in reports.items()
-            if report["cost_would_trigger"] is True
-        ),
         "wall_would_trigger": sorted(
             task_id
             for task_id, report in reports.items()
