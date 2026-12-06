@@ -220,7 +220,7 @@ the document.
 | `context_overflow` | boolean | True when the request did not fit the context window |
 | `final_text` | string | The text of the last assistant message of this invocation |
 | `turns` | integer | The messages that this invocation added after its input |
-| `usage` | object | `input_tokens`, `output_tokens`, `reasoning_output_tokens` (or null), `thinking_bytes`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd` |
+| `usage` | object | `input_tokens`, `output_tokens`, `reasoning_output_tokens` (or null), `thinking_bytes`, `cache_read_tokens`, `cache_write_tokens`. `input_tokens` excludes cache reads, so `input_tokens + cache_read_tokens + cache_write_tokens` is the provider's reported prompt total. There is no cost field (ADR-041). |
 | `evidence` | object | `status`: `unknown`, `no_mutations`, `verified`, or `unverified` |
 | `duration_ms` | integer | Time from the start of the run function to the document. It includes the system prompt, the MCP server start, the agent loop, and the session save. It excludes the process start, the configuration, the provider setup, and the claim of the session. |
 

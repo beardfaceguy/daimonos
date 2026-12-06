@@ -166,7 +166,6 @@ pub struct AgentRunRecord {
     pub thinking_bytes: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
-    pub cost_usd: f64,
     pub stop_reason: String,
     pub turns: u32,
 }
@@ -178,7 +177,6 @@ pub struct AgentRunsSummary {
     pub total_output_tokens: u64,
     pub total_cache_read_tokens: u64,
     pub total_cache_write_tokens: u64,
-    pub total_cost_usd: f64,
 }
 
 pub struct AnalyticsStore {
@@ -227,7 +225,6 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     thinking_bytes INTEGER NOT NULL DEFAULT 0,
     cache_read_tokens INTEGER NOT NULL,
     cache_write_tokens INTEGER NOT NULL,
-    cost_usd REAL NOT NULL,
     stop_reason TEXT NOT NULL,
     turns INTEGER NOT NULL DEFAULT 0,
     oneshot_session_id TEXT
@@ -249,13 +246,20 @@ fn migrate_schema(conn: &Connection) -> Result<(), String> {
         "ALTER TABLE agent_runs ADD COLUMN thinking_bytes INTEGER NOT NULL DEFAULT 0",
         // ADR-036: the named one-shot session of a run.
         "ALTER TABLE agent_runs ADD COLUMN oneshot_session_id TEXT",
+        // ADR-041: cost is no longer reported. No provider measures it, so the
+        // stored values were computed from compiled-in price tables. Dropping
+        // the column keeps `record_agent_run` insertable on a pre-ADR-041 DB,
+        // where `cost_usd` was declared NOT NULL with no default.
+        "ALTER TABLE agent_runs DROP COLUMN cost_usd",
     ];
     for sql in migrations {
         if let Err(e) = conn.execute_batch(sql) {
             let msg = e.to_string();
             // SQLite returns "duplicate column name: …" when the column
-            // is already present from a prior migration / fresh CREATE.
-            if !msg.contains("duplicate column name") {
+            // is already present from a prior migration / fresh CREATE, and
+            // "no such column: …" when a DROP COLUMN migration has already
+            // run or the table was created without that column.
+            if !msg.contains("duplicate column name") && !msg.contains("no such column") {
                 return Err(format!("schema migration ({sql}): {msg}"));
             }
         }
@@ -442,9 +446,9 @@ impl AnalyticsStore {
         let _ = db.execute(
             "INSERT INTO agent_runs (timestamp, session_id, external_session_id,
              task_prefix, input_tokens, output_tokens, reasoning_output_tokens,
-             thinking_bytes, cache_read_tokens, cache_write_tokens, cost_usd,
+             thinking_bytes, cache_read_tokens, cache_write_tokens,
              stop_reason, turns, oneshot_session_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 now,
                 self.session_id,
@@ -456,7 +460,6 @@ impl AnalyticsStore {
                 rec.thinking_bytes as i64,
                 rec.cache_read_tokens as i64,
                 rec.cache_write_tokens as i64,
-                rec.cost_usd,
                 rec.stop_reason,
                 rec.turns as i32,
                 rec.oneshot_session_id.as_deref(),
@@ -473,8 +476,7 @@ impl AnalyticsStore {
                     COALESCE(SUM(input_tokens), 0),
                     COALESCE(SUM(output_tokens), 0),
                     COALESCE(SUM(cache_read_tokens), 0),
-                    COALESCE(SUM(cache_write_tokens), 0),
-                    COALESCE(SUM(cost_usd), 0.0)
+                    COALESCE(SUM(cache_write_tokens), 0)
              FROM agent_runs WHERE timestamp >= ?1",
             params![cutoff_str],
             |row| {
@@ -484,7 +486,6 @@ impl AnalyticsStore {
                     total_output_tokens: row.get::<_, i64>(2)? as u64,
                     total_cache_read_tokens: row.get::<_, i64>(3)? as u64,
                     total_cache_write_tokens: row.get::<_, i64>(4)? as u64,
-                    total_cost_usd: row.get::<_, f64>(5)?,
                 })
             },
         )
@@ -724,10 +725,7 @@ impl AnalyticsStore {
                 } else {
                     0.0
                 };
-                out.push_str(&format!(
-                    "  Cache hit rate: {:.1}%  Total cost: ${:.4}\n",
-                    hit_rate, ar.total_cost_usd
-                ));
+                out.push_str(&format!("  Cache hit rate: {hit_rate:.1}%\n"));
             }
         }
 
@@ -1345,6 +1343,22 @@ mod tests {
             )
             .unwrap();
         assert_eq!(legacy, (None, 0));
+        drop(db);
+
+        // ADR-041: the legacy table declared `cost_usd REAL NOT NULL` with no
+        // default, so recording a run would fail unless the migration dropped
+        // that column. Prove the insert lands on a migrated legacy DB.
+        store.record_agent_run(&sample_agent_run());
+        let runs = store.agent_runs_summary(36500).unwrap();
+        assert_eq!(
+            runs.total_runs, 2,
+            "legacy agent run + new run must coexist after the cost_usd drop"
+        );
+        let has_cost = store
+            .db_lock()
+            .prepare("SELECT cost_usd FROM agent_runs")
+            .is_ok();
+        assert!(!has_cost, "cost_usd must be gone from a migrated legacy DB");
     }
 
     // --- agent_runs table (#877) ---
@@ -1360,7 +1374,6 @@ mod tests {
             thinking_bytes: 0,
             cache_read_tokens: 200,
             cache_write_tokens: 100,
-            cost_usd: 0.0125,
             stop_reason: "end_turn".into(),
             turns: 3,
         }
@@ -1441,23 +1454,34 @@ mod tests {
     }
 
     #[test]
-    fn record_agent_run_stores_cost_and_stop_reason() {
+    fn record_agent_run_stores_stop_reason() {
         let (_dir, store) = test_store();
         store.record_agent_run(&AgentRunRecord {
             oneshot_session_id: None,
-            cost_usd: 0.5678,
             stop_reason: "max_tokens".into(),
             ..sample_agent_run()
         });
 
         let db = store.db_lock();
-        let (cost, reason): (f64, String) = db
-            .query_row("SELECT cost_usd, stop_reason FROM agent_runs", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+        let reason: String = db
+            .query_row("SELECT stop_reason FROM agent_runs", [], |r| r.get(0))
             .unwrap();
-        assert!((cost - 0.5678).abs() < 1e-9);
         assert_eq!(reason, "max_tokens");
+    }
+
+    /// ADR-041: cost is not reported, so the column must not come back on a
+    /// freshly created DB either.
+    #[test]
+    fn agent_runs_has_no_cost_column() {
+        let (_dir, store) = test_store();
+        store.record_agent_run(&sample_agent_run());
+        assert!(
+            store
+                .db_lock()
+                .prepare("SELECT cost_usd FROM agent_runs")
+                .is_err(),
+            "a fresh agent_runs table must not declare cost_usd"
+        );
     }
 
     #[test]
@@ -1487,7 +1511,6 @@ mod tests {
             output_tokens: 500,
             cache_read_tokens: 200,
             cache_write_tokens: 100,
-            cost_usd: 0.01,
             ..sample_agent_run()
         });
         store.record_agent_run(&AgentRunRecord {
@@ -1496,7 +1519,6 @@ mod tests {
             output_tokens: 1000,
             cache_read_tokens: 400,
             cache_write_tokens: 200,
-            cost_usd: 0.02,
             ..sample_agent_run()
         });
 
@@ -1506,7 +1528,6 @@ mod tests {
         assert_eq!(summary.total_output_tokens, 1500);
         assert_eq!(summary.total_cache_read_tokens, 600);
         assert_eq!(summary.total_cache_write_tokens, 300);
-        assert!((summary.total_cost_usd - 0.03).abs() < 1e-9);
     }
 
     #[test]
@@ -1514,7 +1535,8 @@ mod tests {
         let (_dir, store) = test_store();
         let summary = store.agent_runs_summary(30).unwrap();
         assert_eq!(summary.total_runs, 0);
-        assert_eq!(summary.total_cost_usd, 0.0);
+        assert_eq!(summary.total_input_tokens, 0);
+        assert_eq!(summary.total_output_tokens, 0);
     }
 
     #[test]

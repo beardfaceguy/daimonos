@@ -68,7 +68,7 @@ We will add three opt-in options to one-shot `daimonos agent`: `--session-id <id
 | `context_overflow` | boolean | From the result |
 | `final_text` | string | The text blocks of the last assistant message of this invocation |
 | `turns` | integer | The same value as the `agent_runs` row |
-| `usage` | object | `input_tokens`, `output_tokens`, `reasoning_output_tokens` (or null), `thinking_bytes`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`. This invocation only. |
+| `usage` | object | `input_tokens`, `output_tokens`, `reasoning_output_tokens` (or null), `thinking_bytes`, `cache_read_tokens`, `cache_write_tokens`. This invocation only. `input_tokens` excludes cache reads. No cost field — see [ADR-041](041-usage-is-reported-in-tokens-not-cost.md). |
 | `evidence` | object | `status`: `unknown`, `no_mutations`, `verified`, or `unverified` |
 | `duration_ms` | integer | Wall time of the invocation |
 
