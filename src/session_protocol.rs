@@ -84,6 +84,11 @@ pub enum ClientMessage {
     PreviewCompaction {
         request_id: String,
     },
+    ApplyCompaction {
+        request_id: String,
+        draft_id: String,
+        summary: String,
+    },
     CancelCompactionPreview {
         request_id: String,
     },
@@ -153,6 +158,9 @@ pub enum ServerMessage {
     /// Private, read-only result. Never replay this frame or treat it as an apply token.
     CompactionPreview {
         request_id: String,
+        /// Attachment-local, single-use authorization for explicit Apply. Old daemons omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft_id: Option<String>,
         /// Discard the draft if last applied sequence is newer, now or at any later event.
         through_seq: u64,
         evicted_turns: usize,
@@ -491,6 +499,9 @@ pub enum SessionEvent {
         usage: ContextUsage,
     },
     ConversationCleared,
+    /// Internal snapshot barrier. The daemon sends an ordinary v3 Snapshot instead.
+    #[serde(skip)]
+    HistoryReplaced(Box<SessionSnapshot>),
     TurnStatusChanged {
         status: TurnStatus,
     },
@@ -839,6 +850,13 @@ impl ProtocolLimits {
                 request_id,
                 self.max_identifier_bytes,
             ),
+            ClientMessage::ApplyCompaction {
+                request_id,
+                draft_id,
+                summary,
+            } => check("apply.request_id", request_id, self.max_identifier_bytes)
+                .or_else(|| check("apply.draft_id", draft_id, self.max_identifier_bytes))
+                .or_else(|| check("apply.summary", summary, self.max_prompt_bytes)),
             ClientMessage::PreviewCompaction { request_id }
             | ClientMessage::CancelCompactionPreview { request_id } => check(
                 "compaction_preview.request_id",

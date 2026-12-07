@@ -67,6 +67,8 @@ pub struct TuiSessionList {
 
 pub(super) struct PreviewPanel {
     pub summary: String,
+    pub draft_id: Option<String>,
+    pub editor: Option<super::input::Composer>,
     pub turns: Option<usize>, // None until a correlated server reply arrives.
     pub scroll: usize,
     pub through_seq: Option<u64>,
@@ -531,6 +533,8 @@ impl TuiSession {
         self.active.controller.try_send(command)?;
         if is_preview {
             self.preview = Some(PreviewPanel {
+                draft_id: None,
+                editor: None,
                 summary: String::new(),
                 turns: None,
                 through_seq: None,
@@ -786,6 +790,7 @@ impl TuiSession {
                         }
                     }
                     SessionClientOutcome::CompactionPreview {
+                        draft_id,
                         request_id,
                         through_seq,
                         evicted_turns,
@@ -800,6 +805,8 @@ impl TuiSession {
                                     "Session changed; request another preview.",
                                 );
                             } else if let Some(panel) = self.preview.as_mut() {
+                                panel.editor = None;
+                                panel.draft_id = draft_id.clone();
                                 panel.through_seq = Some(*through_seq);
                                 panel.summary = crate::tui::render::sanitize(summary);
                                 panel.turns = Some(*evicted_turns);
@@ -817,6 +824,9 @@ impl TuiSession {
                     } => {
                         self.pending_request_ids.remove(request_id);
                         self.pending_operations.remove(operation.as_str());
+                        if operation == "apply_compaction" {
+                            state.push_system_message("Compaction applied.");
+                        }
                     }
                     SessionClientOutcome::SessionList { request_id, .. } => {
                         self.pending_request_ids.remove(request_id);
@@ -2495,6 +2505,7 @@ mod tests {
             };
             server
                 .send(&ServerMessage::CompactionPreview {
+                    draft_id: None,
                     request_id,
                     through_seq: 0,
                     evicted_turns: 1,
@@ -2545,6 +2556,7 @@ mod tests {
             };
             server
                 .send(&ServerMessage::CompactionPreview {
+                    draft_id: None,
                     request_id,
                     through_seq: 0,
                     evicted_turns: 2,
@@ -2581,6 +2593,7 @@ mod tests {
                 .unwrap();
             server
                 .send(&ServerMessage::CompactionPreview {
+                    draft_id: None,
                     request_id,
                     through_seq: 0,
                     evicted_turns: 1,

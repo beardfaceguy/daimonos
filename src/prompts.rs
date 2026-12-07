@@ -96,6 +96,31 @@ pub fn workspace_agent_instructions_path(workspace: &std::path::Path) -> PathBuf
     workspace.join("agent-instructions.md")
 }
 
+/// Preserve which instruction sources the caller authorized at process launch.
+#[derive(Clone, Debug)]
+pub(crate) struct InstructionPolicy {
+    pub path: Option<PathBuf>,
+    pub explicit_only: bool,
+}
+impl InstructionPolicy {
+    pub async fn load(
+        &self,
+        cfg: &Config,
+        workspace: &std::path::Path,
+    ) -> std::io::Result<Option<String>> {
+        let path = self.path.as_deref();
+        if self.explicit_only {
+            load_agent_instructions_explicit_only(path, workspace).await
+        } else if let Some(authority) = &cfg.filesystem_authority {
+            load_agent_instructions_confined(path, workspace, authority).await
+        } else if cfg.state_authority.is_some() {
+            load_agent_instructions_with_user_config(path, workspace, false).await
+        } else {
+            load_agent_instructions(path, workspace).await
+        }
+    }
+}
+
 /// Load additional instructions for `agent`, `chat`, and ACP.
 ///
 /// An explicit `--agent-instructions` path is a precise single-file override: it
@@ -407,7 +432,7 @@ pub async fn assembled_agent_prompt(
     (prompt, sizes)
 }
 
-fn append_prompt_section(prompt: &mut String, section: &str) {
+pub(crate) fn append_prompt_section(prompt: &mut String, section: &str) {
     if section.is_empty() {
         return;
     }

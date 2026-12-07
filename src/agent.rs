@@ -2599,14 +2599,14 @@ pub(crate) struct SummaryRequest {
 }
 
 impl SummaryRequest {
-    pub(crate) async fn preview(self) -> Option<(usize, String)> {
+    pub(crate) async fn preview(self) -> Option<(usize, usize, String)> {
         let spend = self.preview_spend.clone();
         let (draft, usage) = self.generate(1).await;
         // No await between the completed provider response and charging it. An
         // abandoned response has unknown usage, never a fabricated zero receipt.
         let mut tracked = spend.lock().unwrap_or_else(|e| e.into_inner());
         *tracked = accumulate_usage(std::mem::take(&mut *tracked), usage);
-        draft.summary.map(|s| (draft.evicted_turns, s))
+        draft.summary.map(|s| (draft.cut, draft.evicted_turns, s))
     }
 
     async fn generate(self, max_attempts: usize) -> (CompactionDraft, Usage) {
@@ -3334,6 +3334,51 @@ impl AgentSession {
         self.messages
             .insert(user_index + 1, Message::assistant(prefix));
         Ok(())
+    }
+
+    pub(crate) async fn refreshed_review_system(
+        &self,
+    ) -> std::io::Result<(String, crate::context_metrics::SystemSections)> {
+        let (cfg, workspace) = {
+            let tools = self.tool_session.lock().await;
+            (tools.cfg.clone(), tools.workspace.clone())
+        };
+        let mut sizes = self.config.system_sections;
+        let system = self.config.system.as_deref().unwrap_or_default();
+        let Some(policy) = &cfg.prompts.launch_instruction_policy else {
+            return Ok((system.to_owned(), sizes));
+        };
+        let new = policy.load(&cfg, &workspace).await?;
+        // Keep the original base and skill catalog. Do not rediscover any instruction sources.
+        let invalid = || std::io::Error::other("invalid launch prompt section boundary");
+        let split = system.len().checked_sub(sizes.skills).ok_or_else(invalid)?;
+        let (before_skills, skills) = system.split_at_checked(split).ok_or_else(invalid)?;
+        let split = before_skills
+            .len()
+            .checked_sub(sizes.instructions)
+            .ok_or_else(invalid)?;
+        let mut out = before_skills.get(..split).ok_or_else(invalid)?.to_owned();
+        let base_len = out.len();
+        crate::prompts::append_prompt_section(&mut out, new.as_deref().unwrap_or(""));
+        sizes.instructions = out.len() - base_len;
+        out.push_str(skills);
+        Ok((out, sizes))
+    }
+
+    pub(crate) async fn lock_review_tools(&self) -> tokio::sync::OwnedMutexGuard<Session> {
+        self.tool_session.clone().lock_owned().await
+    }
+
+    pub(crate) fn install_reviewed_history(
+        &mut self,
+        messages: Vec<Message>,
+        system: (String, crate::context_metrics::SystemSections),
+    ) {
+        self.config.system = Some(system.0);
+        self.config.system_sections = system.1;
+        self.inflight_turn = None;
+        self.messages = messages; // Install exactly the bytes accepted by the storage transaction.
+        self.last_prompt_tokens = 0;
     }
 
     /// Replace the conversation history, e.g. restoring a persisted ACP

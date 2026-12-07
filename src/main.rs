@@ -1277,30 +1277,15 @@ async fn main() -> anyhow::Result<()> {
         | None => false,
     };
     if uses_agent_prompt {
-        cfg.prompts.additional_agent_instructions = match if explicit_only {
-            prompts::load_agent_instructions_explicit_only(
-                cli.agent_instructions.as_deref(),
-                &workspace,
-            )
-            .await
-        } else if let Some(authority) = &cfg.filesystem_authority {
-            prompts::load_agent_instructions_confined(
-                cli.agent_instructions.as_deref(),
-                &workspace,
-                authority,
-            )
-            .await
-        } else if cfg.state_authority.is_some() {
-            prompts::load_agent_instructions_with_user_config(
-                cli.agent_instructions.as_deref(),
-                &workspace,
-                false,
-            )
-            .await
-        } else {
-            prompts::load_agent_instructions(cli.agent_instructions.as_deref(), &workspace).await
-        } {
-            Ok(instructions) => instructions,
+        let policy = prompts::InstructionPolicy {
+            path: cli.agent_instructions.clone(),
+            explicit_only,
+        };
+        cfg.prompts.additional_agent_instructions = match policy.load(&cfg, &workspace).await {
+            Ok(instructions) => {
+                cfg.prompts.launch_instruction_policy = Some(policy);
+                instructions
+            }
             Err(e) => {
                 eprintln!("agent instructions: {e}");
                 std::process::exit(2);

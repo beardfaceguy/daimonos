@@ -381,10 +381,37 @@ pub(super) fn render_compaction_preview(
     buf: &mut Buffer,
 ) {
     let modal = centered_rect(80, area.height.saturating_sub(2), area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" Compaction preview | Up/Down | Esc discards ");
+    let title = if panel.editor.is_some() {
+        " Edit summary | Enter applies | Esc discards "
+    } else if panel.draft_id.is_some() {
+        " Compaction preview | e edit/apply | Esc discards "
+    } else {
+        " Compaction preview | Up/Down | Esc discards "
+    };
+    let block = Block::default().borders(Borders::ALL).title(title);
     let inner = block.inner(modal);
+    if let Some(editor) = &panel.editor {
+        let mut text = sanitize(&editor.as_str()[..editor.cursor()]);
+        text.push('▏');
+        text.push_str(&sanitize(&editor.as_str()[editor.cursor()..]));
+        let (rows, _, _) = wrap_composer(&text, inner.width.max(1) as usize);
+        let (prefix, _, _) = wrap_composer(
+            &sanitize(&editor.as_str()[..editor.cursor()]),
+            inner.width.max(1) as usize,
+        );
+        let offset = prefix.lines().count().saturating_sub(inner.height as usize);
+        Clear.render(modal, buf);
+        block.render(modal, buf);
+        Paragraph::new(
+            rows.lines()
+                .skip(offset)
+                .take(inner.height as usize)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .render(inner, buf);
+        return;
+    }
     let text = match panel.turns {
         Some(n) => format!(
             "Draft for {n} earlier turn(s). History unchanged.\n\n{}",

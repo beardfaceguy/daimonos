@@ -75,9 +75,19 @@ a saved archive, or an instruction to the model. An unsuccessful preview never
 inserts the automatic truncation marker. The next ordinary turn uses the same
 history it would have used without the preview.
 
-This command does not apply edits, create an undo point, or change the current
-automatic-compaction threshold. Those changes require the separate reviewed
-application protocol in proposed ADR-040. Named one-shot sessions are unchanged.
+On a supported daemon, press `e` to review and edit the summary. Press Enter
+in the editor to **apply** the text. Esc discards the draft. Without `e`, the
+daemon did not offer Apply. Only the requesting local attachment can use its
+single-use `draft_id`. A new preview or disconnect invalidates it.
+
+Apply checks the history and durable generation under session admission. A
+stale or unsaved base is refused; request a fresh preview after the session is
+saved. On success SQLite archives the original before replacing the earlier
+messages. Every observer receives a new snapshot. The next prompt uses the
+approved summary and surviving turns. Apply reloads instructions under the
+original launch policy. An accepted commit survives client disconnect.
+Interactive Undo, partial selection, and automatic threshold changes are not
+available. Named one-shot compaction remains unchanged.
 
 ## One-shot sessions and the JSON result
 

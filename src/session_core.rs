@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::oneshot;
 
+mod reviewed_compaction;
 use crate::agent::AgentSession;
 use crate::compaction::CompactionPolicy;
 use crate::providers::{ContentBlock, Message, Role, ThinkingLevel};
@@ -13,6 +14,7 @@ use crate::session_protocol::{
     RuntimeOption, RuntimeValue, SessionEvent, SessionUsage, TurnStatus,
 };
 use crate::session_store::{SessionStore, SessionWriteOutcome, SessionWriter};
+pub(crate) use reviewed_compaction::ReviewBase;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnError {
@@ -377,7 +379,11 @@ impl SessionEventRouter {
                 .replay
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            replay.push_back((sequence, event.clone()));
+            if matches!(event, SessionEvent::HistoryReplaced(_)) {
+                replay.clear();
+            } else {
+                replay.push_back((sequence, event.clone()));
+            }
             while replay.len() > self.max_replay_events {
                 replay.pop_front();
             }
@@ -1123,31 +1129,6 @@ impl SessionCore {
         Ok(changed)
     }
 
-    /// One speculative request per session, not a lock on prompts or edits. The
-    /// event watermark is conservative: unrelated updates may invalidate a draft.
-    pub(crate) async fn preview_compaction(&self) -> Result<(u64, usize, String), &'static str> {
-        let _permit =
-            SessionMutationPermit::acquire(&self.preview_active).map_err(|_| "session_busy")?;
-        let (seq, request) = {
-            let session = self.session.try_lock().map_err(|_| "session_busy")?;
-            if self.turn_is_active() || self.mutation_active.load(Ordering::Acquire) {
-                return Err("session_busy");
-            }
-            let seq = self.events.latest_sequence();
-            (
-                seq,
-                session
-                    .summary_request("manual_preview")
-                    .ok_or("nothing_to_compact")?,
-            )
-        };
-        let preview = request.preview().await.ok_or("summary_failed")?;
-        if self.turn_is_active() || self.events.latest_sequence() != seq {
-            return Err("preview_stale");
-        }
-        Ok((seq, preview.0, preview.1))
-    }
-
     #[cfg(test)]
     pub(crate) fn preview_is_active(&self) -> bool {
         self.preview_active.load(Ordering::Acquire)
@@ -1769,11 +1750,7 @@ impl SessionCore {
         let mut outcome_index = 0;
         let mut turn_started = false;
         for message in session.history() {
-            let starts_turn = message.role == Role::User
-                && message
-                    .content
-                    .iter()
-                    .any(|block| matches!(block, ContentBlock::Text(_)));
+            let starts_turn = crate::agent::is_user_turn_message(message);
             if starts_turn {
                 if turn_started {
                     if let Some(outcome) = outcomes.get(outcome_index) {

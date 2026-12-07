@@ -340,6 +340,8 @@ pub struct PromptsConfig {
     /// the default file or `--agent-instructions`, never deserialized from TOML.
     #[serde(skip)]
     pub additional_agent_instructions: Option<String>,
+    #[serde(skip)]
+    pub(crate) launch_instruction_policy: Option<crate::prompts::InstructionPolicy>,
     /// Resolved embedded defaults plus any runtime override.
     #[serde(skip)]
     pub resolved_tool_descriptions: crate::tool_descriptions::ToolDescriptions,
