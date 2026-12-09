@@ -16,6 +16,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- TUI mode (`agent --interactive`) no longer repaints the transcript 20 times
+  a second while idle. The 50 ms render tick drew unconditionally, with no
+  dirty tracking anywhere in the event loop, so an idle session with a 90-turn
+  transcript burned roughly half a core redrawing identical frames. The tick
+  now draws only when a session update has arrived since the last draw;
+  terminal input still draws immediately, as it always did (vikunja #1741).
+
 - `git_read show_file` now applies `--tool-input-bytes` to the full pinned blob even without a digest. Other Git reads refuse input or entry budgets they cannot enforce. Calls without those limits keep their previous behavior.
 - Startup `cargo` availability probe no longer installs a Rust toolchain. The
   probe now sets `RUSTUP_AUTO_INSTALL=0`, so inside a project that pins a
