@@ -16,6 +16,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- The agent logs every provider attempt before it is issued, and a turn logs
+  that it started and how it ended. The retry loop recorded only *failed*
+  attempts, so an attempt that hung was indistinguishable in the log from one
+  that was never made, and no turn-lifecycle event was logged at all — a
+  user-visible `[turn interrupted]` produced no line. Together these made a
+  reported hang impossible to date or localize from its log. New events:
+  `provider_attempt_started` (attempt, max_attempts, model, generation
+  ordinal) on `daimonos::agent`, and `turn_started` / `turn_ended` (session
+  id, and `idle` vs `cancelled`) on `daimonos::session_core`. All at INFO: a
+  line nobody sees at the default level would not have helped (vikunja #1741).
+
 - `git_read show_file` now applies `--tool-input-bytes` to the full pinned blob even without a digest. Other Git reads refuse input or entry budgets they cannot enforce. Calls without those limits keep their previous behavior.
 - Startup `cargo` availability probe no longer installs a Rust toolchain. The
   probe now sets `RUSTUP_AUTO_INSTALL=0`, so inside a project that pins a
