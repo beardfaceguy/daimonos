@@ -1181,6 +1181,22 @@ async fn run_inner(
         let mut retries = 0u32;
         let mut thinking_bytes = 0u64;
         let mut resp = loop {
+            // #1741: log before the request is issued, not only after one
+            // fails. The retry loop used to record failures alone, which made
+            // an attempt that hung indistinguishable from an attempt that was
+            // never made — the hang that motivated this left "attempt 2" as
+            // its last line and no way to tell whether attempt 3 had been
+            // handed to the provider. INFO, not DEBUG: a line nobody sees at
+            // the default level would not have helped.
+            tracing::info!(
+                target: "daimonos::agent",
+                event = "provider_attempt_started",
+                attempt = retries + 1,
+                max_attempts = config.provider_retry.max_attempts,
+                model = %opts.model,
+                ordinal,
+                "issuing provider request"
+            );
             let attempt = match &config.on_stream_event {
                 Some(hook) => {
                     provider
@@ -8686,6 +8702,149 @@ mod tests {
             turn.evidence.status(),
             crate::evidence::EvidenceStatus::Unverified,
             "a successful install proves nothing about the code"
+        );
+    }
+
+    /// Install a permissive global subscriber once per test process.
+    ///
+    /// tracing caches callsite interest process-wide, and `NoSubscriber`
+    /// reports every callsite disabled. So any sibling test that reaches a
+    /// callsite while no subscriber is installed caches `Interest::never()`
+    /// for the whole process, and a later thread-local capture sees nothing —
+    /// which is exactly how this assertion failed in the full suite while
+    /// passing alone. A permissive global keeps registration enabled; a
+    /// thread-local `set_default` still takes precedence for the capture.
+    fn enable_tracing_callsites() {
+        static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        ONCE.get_or_init(|| {
+            use tracing_subscriber::layer::SubscriberExt;
+            let permissive =
+                tracing_subscriber::registry().with(tracing_subscriber::filter::LevelFilter::TRACE);
+            let _ = tracing::subscriber::set_global_default(permissive);
+        });
+    }
+
+    /// Collect the fields of every event with this target and `event` name.
+    #[derive(Clone)]
+    struct EventCapture {
+        target: &'static str,
+        name: &'static str,
+        seen: Arc<Mutex<Vec<std::collections::BTreeMap<String, String>>>>,
+    }
+
+    impl EventCapture {
+        fn new(target: &'static str, name: &'static str) -> Self {
+            Self {
+                target,
+                name,
+                seen: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn field(&self, key: &str) -> Vec<String> {
+            self.seen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .filter_map(|fields| fields.get(key).cloned())
+                .collect()
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() != self.target {
+                return;
+            }
+            #[derive(Default)]
+            struct Visitor(std::collections::BTreeMap<String, String>);
+            impl tracing::field::Visit for Visitor {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.0.insert(field.name().to_string(), value.to_string());
+                }
+                fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                    self.0.insert(field.name().to_string(), value.to_string());
+                }
+                fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+                    self.0.insert(field.name().to_string(), value.to_string());
+                }
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.insert(
+                        field.name().to_string(),
+                        format!("{value:?}").trim_matches('"').to_string(),
+                    );
+                }
+            }
+            let mut visitor = Visitor::default();
+            event.record(&mut visitor);
+            if visitor.0.get("event").map(String::as_str) == Some(self.name) {
+                self.seen
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(visitor.0);
+            }
+        }
+    }
+
+    /// vikunja #1741: the retry loop logged only *failed* attempts, so an
+    /// attempt that hung was indistinguishable in the log from one that was
+    /// never issued. That is exactly what blocked the diagnosis: the last
+    /// line was "retrying after backoff attempt 2" and nothing said whether
+    /// attempt 3 had been handed to the provider.
+    ///
+    /// The line that matters is the one for the final attempt, which under the
+    /// old instrumentation produced no record at all.
+    #[tokio::test]
+    async fn every_provider_attempt_is_logged_before_it_is_issued() {
+        use tracing_subscriber::layer::SubscriberExt;
+        enable_tracing_callsites();
+        let capture = EventCapture::new("daimonos::agent", "provider_attempt_started");
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let guard = tracing::subscriber::set_default(subscriber);
+
+        // Two failures then success: attempts 1 and 2 fail and are retried,
+        // attempt 3 is the one the old log never mentioned.
+        let provider = FlakyProvider {
+            failures: Mutex::new(2),
+            calls: Mutex::new(0),
+        };
+        let config = AgentConfig {
+            provider_retry: ProviderRetryConfig {
+                max_attempts: 2,
+                base_delay: std::time::Duration::ZERO,
+                failover_models: vec![],
+            },
+            ..AgentConfig::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let result = run(
+            &provider,
+            shared(session_in(dir.path())),
+            vec![Message::user("hi")],
+            &config,
+        )
+        .await;
+        drop(guard);
+
+        assert_eq!(result.stop_reason, StopReason::EndTurn);
+        assert_eq!(*provider.calls.lock().unwrap(), 3, "2 failures + success");
+        assert_eq!(
+            capture.field("attempt"),
+            vec!["1", "2", "3"],
+            "every attempt must be logged before it is issued, the last included"
+        );
+        assert_eq!(
+            capture.field("max_attempts"),
+            vec!["2", "2", "2"],
+            "the budget belongs on the line that reports the attempt"
         );
     }
 }
