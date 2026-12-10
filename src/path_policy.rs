@@ -311,6 +311,9 @@ pub struct FsLimits {
     pub max_symlinks: u32,
     /// Maximum bytes in one symlink target.
     pub max_symlink_target_bytes: usize,
+    /// Total `openat2` attempts for one resolution before a kernel resolution
+    /// race (EAGAIN) is surfaced instead of retried (vikunja #1742).
+    pub max_resolve_retries: u32,
 }
 
 impl Default for FsLimits {
@@ -322,6 +325,7 @@ impl Default for FsLimits {
             max_walk_entries: index.max_walk_entries,
             max_symlinks: tools.max_symlinks,
             max_symlink_target_bytes: tools.max_symlink_target_bytes,
+            max_resolve_retries: tools.max_resolve_retries,
         }
     }
 }
@@ -614,8 +618,47 @@ mod sys {
         resolve: u64,
     }
 
-    /// Open relative to `dirfd` with the caller's kernel resolver flags.
+    /// Retry a resolver open while the kernel reports a resolution race.
+    ///
+    /// `openat2(2)` fails with EAGAIN when a concurrent rename or mount means
+    /// it cannot prove a `..` traversal stayed beneath the root without taking
+    /// the rename lock, and documents the call as retryable. Passing that
+    /// errno on turns a transient race into a hard refusal and hides the real
+    /// policy verdict — an escaping symlink came back as `path_read_failed`
+    /// instead of `symlink_refused` (vikunja #1742).
+    ///
+    /// `attempts` bounds the total tries. A budget of zero still makes one, so
+    /// a misconfigured bound cannot disable opening altogether.
+    pub(super) fn retry_while_eagain<T>(
+        attempts: u32,
+        mut open: impl FnMut() -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let mut remaining = attempts.max(1);
+        loop {
+            let result = open();
+            remaining -= 1;
+            let racing =
+                matches!(&result, Err(error) if error.raw_os_error() == Some(libc::EAGAIN));
+            if !racing || remaining == 0 {
+                return result;
+            }
+        }
+    }
+
+    /// Open relative to `dirfd` with the caller's kernel resolver flags,
+    /// retrying a kernel resolution race up to `attempts` times in all.
     pub(super) fn openat2(
+        dirfd: RawFd,
+        path: &CString,
+        flags: libc::c_int,
+        resolve: u64,
+        attempts: u32,
+    ) -> std::io::Result<OwnedFd> {
+        retry_while_eagain(attempts, || openat2_once(dirfd, path, flags, resolve))
+    }
+
+    /// One `openat2(2)` syscall, with no retry. Callers want `openat2`.
+    fn openat2_once(
         dirfd: RawFd,
         path: &CString,
         flags: libc::c_int,
@@ -801,6 +844,7 @@ impl FilesystemAuthority {
             &dot,
             libc::O_PATH | libc::O_DIRECTORY,
             libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS,
+            limits.max_resolve_retries,
         ) {
             Ok(_probe) => {}
             Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
@@ -841,6 +885,7 @@ impl FilesystemAuthority {
             &dot,
             libc::O_PATH | libc::O_DIRECTORY,
             libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS,
+            FsLimits::default().max_resolve_retries,
         ) {
             Err(error) if error.raw_os_error() == Some(libc::EBADF) => Ok(()),
             Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => {
@@ -969,6 +1014,7 @@ impl FilesystemAuthority {
                 &name_c,
                 libc::O_PATH | libc::O_NOFOLLOW,
                 libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS,
+                self.limits.max_resolve_retries,
             )
         };
         let node = open_link().map_err(|error| map_open_err(path, error))?;
@@ -1051,6 +1097,7 @@ impl FilesystemAuthority {
             &requested,
             libc::O_PATH,
             libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS,
+            self.limits.max_resolve_retries,
         ) {
             Ok(node) => node,
             Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
@@ -1150,6 +1197,7 @@ impl FilesystemAuthority {
                 &cand_c,
                 libc::O_PATH | libc::O_NOFOLLOW,
                 libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS,
+                self.limits.max_resolve_retries,
             )
             .map_err(|e| map_open_err(argument, e))?;
 
@@ -1240,6 +1288,7 @@ impl FilesystemAuthority {
             &tail_c,
             libc::O_PATH | libc::O_DIRECTORY,
             libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS,
+            self.limits.max_resolve_retries,
         )
         .map_err(|e| map_open_err(argument, e))?;
         let st = sys::fstat(node.as_raw_fd()).map_err(|e| map_open_err(argument, e))?;
@@ -1271,6 +1320,13 @@ fn map_open_err(argument: &Path, e: std::io::Error) -> ToolFailure {
         Some(libc::ENOENT) => {
             ToolFailure::refusal(CODE_PATH_NOT_FOUND, "path does not exist", Some(argument))
         }
+        // A resolution race the retry budget could not outlast. Distinct from
+        // an unreadable path: the policy verdict here is unknown, not denied.
+        Some(libc::EAGAIN) => ToolFailure::refusal(
+            "path_read_failed",
+            "path resolution kept racing with a concurrent rename or mount",
+            Some(argument),
+        ),
         _ => ToolFailure::refusal(
             // Non-policy I/O outcome (e.g. not found, permission). Passed through
             // for the integrator's existing read error surfacing; not a reviewed
@@ -1546,6 +1602,7 @@ impl FilesystemAuthority {
                 self.root_fd.as_raw_fd(),
                 &child_rel,
                 self.limits.max_symlink_target_bytes,
+                self.limits.max_resolve_retries,
             )
             .unwrap_or_else(|| {
                 (
@@ -1623,6 +1680,7 @@ fn classify_at(
     rootfd: libc::c_int,
     relative: &Path,
     max_target_bytes: usize,
+    resolve_retries: u32,
 ) -> Option<(EntryKind, Option<String>)> {
     use std::os::fd::AsRawFd;
     let path = sys::cstring(relative).ok()?;
@@ -1631,6 +1689,7 @@ fn classify_at(
         &path,
         libc::O_PATH | libc::O_NOFOLLOW,
         libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS,
+        resolve_retries,
     )
     .ok()?;
     let stat = sys::fstat(node.as_raw_fd()).ok()?;
@@ -2096,5 +2155,107 @@ mod tests {
         let auth = authority(dir.path());
         let err = auth.open_read(Path::new("pipe")).unwrap_err();
         assert_eq!(err.code, CODE_UNSUPPORTED_FILE_TYPE);
+    }
+
+    // vikunja #1742: `openat2(2)` reports EAGAIN when a concurrent rename or
+    // mount means the kernel cannot prove a `..` traversal stayed beneath the
+    // root without taking the rename lock. The man page documents it as
+    // retryable. Surfacing it instead turned a transient race into a hard
+    // refusal and masked the real policy verdict: an escaping symlink came
+    // back as `path_read_failed` rather than `symlink_refused`.
+
+    #[test]
+    fn resolver_retry_returns_a_first_attempt_success_without_retrying() {
+        let attempts = std::cell::Cell::new(0);
+        let got = sys::retry_while_eagain(4, || {
+            attempts.set(attempts.get() + 1);
+            Ok(7)
+        })
+        .unwrap();
+        assert_eq!((got, attempts.get()), (7, 1));
+    }
+
+    #[test]
+    fn resolver_retry_retries_while_the_kernel_reports_eagain() {
+        let attempts = std::cell::Cell::new(0);
+        let got = sys::retry_while_eagain(4, || {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() < 3 {
+                return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
+            }
+            Ok(7)
+        })
+        .unwrap();
+        assert_eq!((got, attempts.get()), (7, 3));
+    }
+
+    #[test]
+    fn resolver_retry_surfaces_eagain_once_the_attempt_budget_is_spent() {
+        let attempts = std::cell::Cell::new(0);
+        let error = sys::retry_while_eagain(3, || -> std::io::Result<i32> {
+            attempts.set(attempts.get() + 1);
+            Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EAGAIN));
+        assert_eq!(attempts.get(), 3, "the budget bounds total attempts");
+    }
+
+    #[test]
+    fn resolver_retry_does_not_retry_an_error_other_than_eagain() {
+        let attempts = std::cell::Cell::new(0);
+        let error = sys::retry_while_eagain(4, || -> std::io::Result<i32> {
+            attempts.set(attempts.get() + 1);
+            Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
+        assert_eq!(attempts.get(), 1, "only EAGAIN is retryable");
+    }
+
+    // A configured budget of zero must not disable opening altogether.
+    #[test]
+    fn resolver_retry_always_makes_one_attempt_even_with_a_zero_budget() {
+        let attempts = std::cell::Cell::new(0);
+        let got = sys::retry_while_eagain(0, || {
+            attempts.set(attempts.get() + 1);
+            Ok(7)
+        })
+        .unwrap();
+        assert_eq!((got, attempts.get()), (7, 1));
+    }
+
+    // A spent budget is a resolution race, not an unreadable path. The message
+    // has to say which, because the code alone cannot.
+    #[test]
+    fn a_spent_resolver_retry_budget_is_not_reported_as_a_generic_open_failure() {
+        let error = map_open_err(
+            Path::new("alias/esc"),
+            std::io::Error::from_raw_os_error(libc::EAGAIN),
+        );
+        assert!(
+            error.message.contains("concurrent rename or mount"),
+            "{}",
+            error.message
+        );
+    }
+
+    // The retry budget is an operational limit, so it comes from config rather
+    // than a literal in the resolver (AGENTS.md: no hardcoded limits).
+    #[test]
+    fn the_resolver_retry_budget_comes_from_the_tool_limits_config() {
+        let configured = crate::config::ToolLimitsConfig::default().max_resolve_retries;
+        assert!(
+            configured >= 2,
+            "a budget below 2 never retries: {configured}"
+        );
+        assert_eq!(FsLimits::default().max_resolve_retries, configured);
+    }
+
+    #[test]
+    fn config_fs_limits_carries_the_configured_resolver_retry_budget() {
+        let mut config = crate::config::Config::default();
+        config.reviewer.tool_limits.max_resolve_retries = 9;
+        assert_eq!(config.fs_limits().max_resolve_retries, 9);
     }
 }
