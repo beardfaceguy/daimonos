@@ -1052,9 +1052,23 @@ impl SessionCore {
         let _ = self.events.emit(SessionEvent::TurnStatusChanged {
             status: crate::session_protocol::TurnStatus::Running,
         });
+        // #1741: the log carried no turn-lifecycle events at all, so a hung
+        // turn could not be dated from it and a user-visible
+        // `[turn interrupted]` produced no line anywhere.
+        let session_id = self
+            .persistence
+            .as_ref()
+            .map(|persistence| persistence.session_id.clone());
+        tracing::info!(
+            target: "daimonos::session_core",
+            event = "turn_started",
+            session_id = session_id.as_deref().unwrap_or("unknown"),
+            "turn started"
+        );
         Ok(SessionTurn {
             active,
             events: &self.events,
+            session_id,
         })
     }
 
@@ -2126,6 +2140,9 @@ pub(crate) fn align_client_user_message_ids(ids: &mut Vec<String>, user_turn_cou
 pub struct SessionTurn<'a> {
     active: ActiveTurn<'a>,
     events: &'a SessionEventRouter,
+    /// For the turn-lifecycle log only (#1741). `None` when the session is not
+    /// persisted, which is the one case that has no id to report.
+    session_id: Option<String>,
 }
 
 impl SessionTurn<'_> {
@@ -2151,11 +2168,20 @@ impl Drop for SessionTurn<'_> {
         // Which terminal event depends on how the turn ended. Emitting `Idle`
         // unconditionally left a cancelled turn indistinguishable from a
         // completed one in the canonical stream.
-        let status = if self.active.is_cancelled() {
-            crate::session_protocol::TurnStatus::Cancelled
+        let (status, label) = if self.active.is_cancelled() {
+            (crate::session_protocol::TurnStatus::Cancelled, "cancelled")
         } else {
-            crate::session_protocol::TurnStatus::Idle
+            (crate::session_protocol::TurnStatus::Idle, "idle")
         };
+        // #1741: paired with `turn_started`. The label is spelled out rather
+        // than derived from the enum's Debug so the log reads in one case.
+        tracing::info!(
+            target: "daimonos::session_core",
+            event = "turn_ended",
+            session_id = self.session_id.as_deref().unwrap_or("unknown"),
+            status = label,
+            "turn ended"
+        );
         if let Err(error) = self.events.emit(SessionEvent::TurnStatusChanged { status }) {
             tracing::error!(
                 target: "daimonos::session_core",
@@ -4105,6 +4131,7 @@ mod tests {
             let turn = SessionTurn {
                 active,
                 events: &router,
+                session_id: None,
             };
             // Mirrors SessionCore::cancel_turn: mark cancelled, emit Cancelling,
             // then signal — so Cancelling precedes the unwind it causes.
@@ -4153,6 +4180,7 @@ mod tests {
             let turn = SessionTurn {
                 active,
                 events: &router,
+                session_id: None,
             };
             assert!(
                 turn.mark_completed(),
@@ -4186,6 +4214,7 @@ mod tests {
             let turn = SessionTurn {
                 active,
                 events: &router,
+                session_id: None,
             };
             let cancelling = || {
                 let _ = router.emit(SessionEvent::TurnStatusChanged {
@@ -4223,6 +4252,7 @@ mod tests {
             let _turn = SessionTurn {
                 active,
                 events: &router,
+                session_id: None,
             };
         }
 
@@ -4252,6 +4282,7 @@ mod tests {
             let turn = SessionTurn {
                 active,
                 events: &router,
+                session_id: None,
             };
             let _ = router.emit(SessionEvent::AssistantDelta {
                 text: "partial".to_string(),
@@ -5876,6 +5907,166 @@ mod tests {
             last_status,
             crate::session_protocol::TurnStatus::Idle,
             "the turn must not rest on Running after an interrupt: {seen:?}"
+        );
+    }
+
+    /// Install a permissive global subscriber once per test process.
+    ///
+    /// tracing caches callsite interest process-wide, and `NoSubscriber`
+    /// reports every callsite disabled. So any sibling test that reaches a
+    /// callsite while no subscriber is installed caches `Interest::never()`
+    /// for the whole process, and a later thread-local capture sees nothing —
+    /// which is exactly how this assertion failed in the full suite while
+    /// passing alone. A permissive global keeps registration enabled; a
+    /// thread-local `set_default` still takes precedence for the capture.
+    fn enable_tracing_callsites() {
+        static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        ONCE.get_or_init(|| {
+            use tracing_subscriber::layer::SubscriberExt;
+            let permissive =
+                tracing_subscriber::registry().with(tracing_subscriber::filter::LevelFilter::TRACE);
+            let _ = tracing::subscriber::set_global_default(permissive);
+        });
+    }
+
+    /// Collect the fields of every event with this target and `event` name.
+    #[derive(Clone)]
+    struct TurnEventCapture {
+        seen: Arc<StdMutex<Vec<std::collections::BTreeMap<String, String>>>>,
+    }
+
+    impl TurnEventCapture {
+        fn new() -> Self {
+            Self {
+                seen: Arc::new(StdMutex::new(Vec::new())),
+            }
+        }
+
+        /// `(event, session_id, status)` for each captured turn-lifecycle line.
+        fn lines(&self) -> Vec<(String, String, String)> {
+            self.seen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .map(|fields| {
+                    (
+                        fields.get("event").cloned().unwrap_or_default(),
+                        fields.get("session_id").cloned().unwrap_or_default(),
+                        fields.get("status").cloned().unwrap_or_default(),
+                    )
+                })
+                .collect()
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TurnEventCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() != "daimonos::session_core" {
+                return;
+            }
+            #[derive(Default)]
+            struct Visitor(std::collections::BTreeMap<String, String>);
+            impl tracing::field::Visit for Visitor {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.0.insert(field.name().to_string(), value.to_string());
+                }
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.insert(
+                        field.name().to_string(),
+                        format!("{value:?}").trim_matches('"').to_string(),
+                    );
+                }
+            }
+            let mut visitor = Visitor::default();
+            event.record(&mut visitor);
+            let is_turn_event = visitor
+                .0
+                .get("event")
+                .is_some_and(|name| name == "turn_started" || name == "turn_ended");
+            if is_turn_event {
+                self.seen
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(visitor.0);
+            }
+        }
+    }
+
+    fn lifecycle_test_core(cwd: &std::path::Path) -> Arc<SessionCore> {
+        let persistence = SessionPersistence::new(
+            "session-lifecycle",
+            SessionStore::new(cwd.join("sessions")),
+            PersistenceRetryPolicy::single_attempt(),
+        );
+        persistence_test_core(cwd, persistence)
+    }
+
+    /// vikunja #1741: the log carried no turn-lifecycle events at all, so the
+    /// hang could not even be dated from it — a user-visible `[turn
+    /// interrupted]` produced no line. A turn must record that it started and
+    /// how it ended, against its session id.
+    #[tokio::test]
+    async fn a_turn_logs_its_start_and_its_terminal_status() {
+        use tracing_subscriber::layer::SubscriberExt;
+        enable_tracing_callsites();
+        let capture = TurnEventCapture::new();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let guard = tracing::subscriber::set_default(subscriber);
+
+        let directory = tempfile::tempdir().unwrap();
+        let core = lifecycle_test_core(directory.path());
+        drop(core.begin_turn().expect("a fresh core has no active turn"));
+        drop(guard);
+
+        assert_eq!(
+            capture.lines(),
+            vec![
+                (
+                    "turn_started".to_string(),
+                    "session-lifecycle".to_string(),
+                    String::new()
+                ),
+                (
+                    "turn_ended".to_string(),
+                    "session-lifecycle".to_string(),
+                    "idle".to_string()
+                ),
+            ]
+        );
+    }
+
+    /// An interrupted turn has to be distinguishable in the log from one that
+    /// ran to completion; that is the case the report could not date.
+    #[tokio::test]
+    async fn an_interrupted_turn_logs_a_cancelled_terminal_status() {
+        use tracing_subscriber::layer::SubscriberExt;
+        enable_tracing_callsites();
+        let capture = TurnEventCapture::new();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let guard = tracing::subscriber::set_default(subscriber);
+
+        let directory = tempfile::tempdir().unwrap();
+        let core = lifecycle_test_core(directory.path());
+        let turn = core.begin_turn().expect("a fresh core has no active turn");
+        assert!(core.cancel_turn(), "the active turn must be cancellable");
+        drop(turn);
+        drop(guard);
+
+        assert_eq!(
+            capture.lines().last().cloned(),
+            Some((
+                "turn_ended".to_string(),
+                "session-lifecycle".to_string(),
+                "cancelled".to_string()
+            )),
         );
     }
 }
