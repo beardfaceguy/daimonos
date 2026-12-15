@@ -68,7 +68,7 @@ We will add three opt-in options to one-shot `daimonos agent`: `--session-id <id
 | `context_overflow` | boolean | From the result |
 | `final_text` | string | The text blocks of the last assistant message of this invocation |
 | `turns` | integer | The same value as the `agent_runs` row |
-| `usage` | object | `input_tokens`, `output_tokens`, `reasoning_output_tokens` (or null), `thinking_bytes`, `cache_read_tokens`, `cache_write_tokens`. This invocation only. `input_tokens` excludes cache reads. No cost field — see [ADR-041](041-usage-is-reported-in-tokens-not-cost.md). |
+| `usage` | object | `input_tokens`, `output_tokens`, `reasoning_output_tokens`, `cache_read_tokens`, `cache_write_tokens` — **each a number or null** — and `thinking_bytes`. This invocation only. `input_tokens` excludes cache reads. Null means the provider reported no count; a number, including `0`, means it did. No cost field — see [ADR-041](041-usage-is-reported-in-tokens-not-cost.md). |
 | `evidence` | object | `status`: `unknown`, `no_mutations`, `verified`, or `unverified` |
 | `duration_ms` | integer | Wall time of the invocation |
 
@@ -98,7 +98,9 @@ A rubber-ducky review of the implementation (log `rubber_ducky/1621-oneshot-sess
 - **Decision 12, order.** The run serializes the document and writes it in one write. No step between the loop result and the write can return early. A failure of the thought log or of the save is reported after the document.
 - **Tool digests.** The digest sorts the keys of the schema, so it does not depend on the key order or on the `preserve_order` feature of serde_json.
 
-The field `usage.thinking_bytes` is the count of thinking bytes that the provider streamed. It is 0 when the provider does not stream.
+The field `usage.thinking_bytes` is the count of thinking bytes that the provider streamed. It is 0 when the provider does not stream. It is never null: daimonos counts those bytes itself, so they are always known.
+
+Every other `usage` count is **nullable**, and a reader must distinguish the two cases. `null` means the provider reported no count for that field; a number, `0` included, means it reported one. Reporting an absent count as `0` was a defect (vikunja #1734): a gateway that intermittently omits its usage frame then reads as a model that produced nothing, and since [ADR-041](041-usage-is-reported-in-tokens-not-cost.md) made tokens the only unit of judgement, there is no longer a cost figure to contradict a fabricated zero. Nullability differs by dialect as well as by call — the native OpenAI Responses API has no cache-write field at all, so `cache_write_tokens` is structurally null there.
 
 ## Alternatives
 

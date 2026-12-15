@@ -826,10 +826,13 @@ fn parse_usage(usage: &Value) -> Usage {
         input: prompt
             .saturating_sub(cache_read)
             .saturating_sub(cache_write),
+        output_reported: usage["completion_tokens"].is_u64(),
         output: usage["completion_tokens"].as_u64().unwrap_or(0),
         reasoning_output: usage["completion_tokens_details"]["reasoning_tokens"].as_u64(),
         thinking_bytes: 0,
+        cache_read_reported: details["cached_tokens"].is_u64(),
         cache_read,
+        cache_write_reported: details["cache_write_tokens"].is_u64(),
         cache_write,
     }
 }
@@ -1649,6 +1652,70 @@ mod tests {
             parse_usage(&json!({"prompt_tokens":0})).reported_prompt_tokens(),
             Some(0)
         );
+    }
+
+    // vikunja #1734: an omitted usage field must stay distinguishable from a
+    // provider-reported zero. `unwrap_or(0)` made "the gateway never sent a
+    // usage frame" read as "the model produced nothing", and since ADR-041
+    // made tokens the only unit of judgement there is no dollar figure left to
+    // contradict a fabricated 0.
+
+    #[test]
+    fn missing_completion_count_is_distinct_from_reported_zero() {
+        assert_eq!(
+            parse_usage(&json!({"prompt_tokens":10})).reported_output_tokens(),
+            None
+        );
+        assert_eq!(
+            parse_usage(&json!({"prompt_tokens":10,"completion_tokens":0}))
+                .reported_output_tokens(),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn missing_cache_details_are_distinct_from_reported_zero() {
+        // vLLM/Ollama shape: the frame arrives, the cache breakdown does not.
+        let absent = parse_usage(&json!({"prompt_tokens":100,"completion_tokens":5}));
+        assert_eq!(absent.reported_cache_read(), None);
+        assert_eq!(absent.reported_cache_write(), None);
+
+        let reported = parse_usage(&json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 5,
+            "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}
+        }));
+        assert_eq!(reported.reported_cache_read(), Some(0));
+        assert_eq!(reported.reported_cache_write(), Some(0));
+    }
+
+    #[test]
+    fn a_dialect_without_cache_writes_reports_them_as_unknown() {
+        // `prompt_tokens_details` carries `cached_tokens` but this dialect has
+        // no cache-write field at all. The details object therefore proves a
+        // read count was reported and proves nothing about writes — Konzern
+        // reads `None` as unknown and `0` as measured, so a fabricated zero
+        // here is worse than reporting nothing (vikunja #1734, #1708).
+        let u = parse_usage(&json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 5,
+            "prompt_tokens_details": {"cached_tokens": 12}
+        }));
+        assert_eq!(u.reported_cache_read(), Some(12));
+        assert_eq!(
+            u.reported_cache_write(),
+            None,
+            "no cache-write field in this dialect: unknown, not zero"
+        );
+    }
+
+    #[test]
+    fn an_absent_usage_frame_reports_nothing_at_all() {
+        let nothing = parse_usage(&json!({}));
+        assert_eq!(nothing.reported_prompt_tokens(), None);
+        assert_eq!(nothing.reported_output_tokens(), None);
+        assert_eq!(nothing.reported_cache_read(), None);
+        assert_eq!(nothing.reported_cache_write(), None);
     }
 
     #[test]

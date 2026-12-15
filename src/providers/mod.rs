@@ -86,6 +86,10 @@ pub struct Usage {
     /// Preserve the distinction between a provider-reported zero and absent input usage.
     pub prompt_reported: bool,
     pub input: u64,
+    /// Whether the provider reported an output count at all. Absent is not
+    /// zero: a gateway that omits the usage frame would otherwise read as a
+    /// model that produced nothing (vikunja #1734).
+    pub output_reported: bool,
     pub output: u64,
     /// Reasoning-token detail already included in `output`; informational only
     /// and never added again when computing totals. `None` means the
@@ -94,7 +98,16 @@ pub struct Usage {
     /// Exact UTF-8 bytes emitted through `ThinkingDelta` for this call. This is
     /// deliberately byte-denominated; it is never presented as a token count.
     pub thinking_bytes: u64,
+    /// Whether the provider reported a cache-read count. Tracked per field
+    /// because the dialects differ: `prompt_tokens_details` is absent on vLLM,
+    /// Ollama and most self-hosted gateways, and the native OpenAI Responses
+    /// API has no cache-write field at all. An unknown split is not a measured
+    /// zero (vikunja #1734).
+    pub cache_read_reported: bool,
     pub cache_read: u64,
+    /// Whether the provider reported a cache-write count. See
+    /// [`cache_read_reported`](Self::cache_read_reported).
+    pub cache_write_reported: bool,
     pub cache_write: u64,
 }
 
@@ -102,6 +115,32 @@ impl Usage {
     pub fn reported_prompt_tokens(&self) -> Option<u64> {
         let n = self.prompt_tokens();
         (self.prompt_reported || n != 0).then_some(n)
+    }
+
+    /// `None` when the provider reported no output count, `Some(0)` when it
+    /// reported zero. A non-zero count cannot have come from a default, so it
+    /// is reported whatever the marker says (vikunja #1734).
+    pub fn reported_output_tokens(&self) -> Option<u64> {
+        (self.output_reported || self.output != 0).then_some(self.output)
+    }
+
+    /// `None` when the provider reported no cache breakdown, `Some(0)` when it
+    /// reported zero cache reads.
+    pub fn reported_cache_read(&self) -> Option<u64> {
+        (self.cache_read_reported || self.cache_read != 0).then_some(self.cache_read)
+    }
+
+    /// `None` when the provider reported no cache breakdown, `Some(0)` when it
+    /// reported zero cache writes.
+    pub fn reported_cache_write(&self) -> Option<u64> {
+        (self.cache_write_reported || self.cache_write != 0).then_some(self.cache_write)
+    }
+
+    /// The non-cached prompt tokens, or `None` when the prompt was never
+    /// reported. Distinct from [`reported_prompt_tokens`], which is the total
+    /// the prompt occupied in the context window, caches included.
+    pub fn reported_input_tokens(&self) -> Option<u64> {
+        (self.prompt_reported || self.input != 0).then_some(self.input)
     }
 
     /// Total tokens the prompt occupied in the model's context window — the
@@ -1632,10 +1671,13 @@ mod tests {
         let u = Usage {
             prompt_reported: true,
             input: 100,
+            output_reported: true,
             output: 9,
             reasoning_output: Some(4),
             thinking_bytes: 9,
+            cache_read_reported: true,
             cache_read: 30,
+            cache_write_reported: true,
             cache_write: 20,
         };
         assert_eq!(u.prompt_tokens(), 150);

@@ -389,6 +389,7 @@ pub fn accumulate_usage(acc: Usage, turn: Usage) -> Usage {
     Usage {
         prompt_reported: acc.prompt_reported || turn.prompt_reported,
         input: acc.input + turn.input,
+        output_reported: acc.output_reported || turn.output_reported,
         output: acc.output + turn.output,
         // Aggregates carry the subtotal of provider-reported details. `None`
         // survives only when no call reported the field; mixed-provider
@@ -399,7 +400,9 @@ pub fn accumulate_usage(acc: Usage, turn: Usage) -> Usage {
             (left, right) => Some(left.unwrap_or(0) + right.unwrap_or(0)),
         },
         thinking_bytes: acc.thinking_bytes.saturating_add(turn.thinking_bytes),
+        cache_read_reported: acc.cache_read_reported || turn.cache_read_reported,
         cache_read: acc.cache_read + turn.cache_read,
+        cache_write_reported: acc.cache_write_reported || turn.cache_write_reported,
         cache_write: acc.cache_write + turn.cache_write,
     }
 }
@@ -6521,10 +6524,13 @@ mod tests {
         let usage = Usage {
             prompt_reported: true,
             input: 120,
+            output_reported: true,
             output: 45,
             reasoning_output: Some(11),
             thinking_bytes: 17,
+            cache_read_reported: true,
             cache_read: 3,
+            cache_write_reported: true,
             cache_write: 7,
         };
         let composition = crate::context_metrics::ContextComposition {

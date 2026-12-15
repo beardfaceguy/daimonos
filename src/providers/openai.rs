@@ -566,10 +566,15 @@ fn parse_usage(usage: &Value) -> Usage {
     Usage {
         prompt_reported: usage["input_tokens"].is_u64(),
         input,
+        output_reported: usage["output_tokens"].is_u64(),
         output,
         reasoning_output,
         thinking_bytes: 0,
+        cache_read_reported: usage["input_tokens_details"]["cached_tokens"].is_u64(),
         cache_read,
+        // The Responses API has no cache-write field, so this is structurally
+        // unknown rather than a measured zero (vikunja #1734).
+        cache_write_reported: false,
         cache_write: 0,
     }
 }

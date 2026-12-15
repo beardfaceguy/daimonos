@@ -45,6 +45,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   id, and `idle` vs `cancelled`) on `daimonos::session_core`. All at INFO: a
   line nobody sees at the default level would not have helped (vikunja #1741).
 
+- An omitted provider usage frame is no longer reported as a measured zero.
+  `parse_usage` read the token fields with `unwrap_or(0)`, so "the gateway
+  never sent usage" was indistinguishable downstream from "the model produced
+  nothing" — and since usage is now reported in tokens only (ADR-041), no cost
+  figure remained to contradict a fabricated zero. `Usage` tracks whether each
+  count was reported, following the `prompt_reported` marker already in tree,
+  and the ADR-036 one-shot result document renders an unreported count as
+  `null` rather than `0`. Tracked per field, because the dialects differ: the
+  native OpenAI Responses API has no cache-write field at all, and
+  `prompt_tokens_details` is absent on vLLM, Ollama and most self-hosted
+  gateways (vikunja #1734).
+
 - `git_read show_file` now applies `--tool-input-bytes` to the full pinned blob even without a digest. Other Git reads refuse input or entry budgets they cannot enforce. Calls without those limits keep their previous behavior.
 - Startup `cargo` availability probe no longer installs a Rust toolchain. The
   probe now sets `RUSTUP_AUTO_INSTALL=0`, so inside a project that pins a
