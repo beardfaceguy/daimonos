@@ -1,0 +1,71 @@
+---
+description: A failed check must propagate or be recorded — never substitute a value that satisfies a later policy test
+globs: "**/*.rs"
+alwaysApply: false
+---
+
+# Fail Closed on an Unknown Answer
+
+When a fallible call decides *what something is* — a file's kind, whether a
+path is confined, whether history exists — a failure means **unknown**, not a
+default. Unknown must never be spelled as the answer that happens to let the
+code proceed.
+
+## What went wrong
+
+Three instances of one shape, found within a week of each other:
+
+- **#1742** (`path_policy.rs`) — `openat2(2)` returns EAGAIN when the kernel
+  cannot prove a `..` traversal stayed beneath the root. Nothing retried it and
+  the errno fell through to a generic `path_read_failed`, so an escaping
+  symlink was reported as an I/O error instead of `symlink_refused`. The policy
+  verdict was replaced by "could not read".
+
+- **#1746** (`path_policy.rs`) — `walk_dir` classifies each entry with
+  `classify_at`, which discards every failure via `.ok()?`. The caller then
+  substitutes a kind derived from followed metadata, which can only be `Dir` or
+  `File`, never `Symlink`. The next line tests
+  `kind != EntryKind::Symlink || opts.follow_symlinks` — so the fabricated
+  `Dir` bypasses `follow_symlinks: false` entirely, silently, with no
+  `SkippedEntry`. Twenty lines earlier the *same function* handles its own
+  `fstat` failure correctly, by skipping.
+
+- **#1747** (`checkpoint.rs`) — `head()` maps every `git rev-parse HEAD`
+  failure to `Ok(None)` under a comment reading "No commits yet". `list()` then
+  returns a successful empty list, telling the caller there is nothing to
+  restore to when the truth is that it could not tell.
+
+In two of the three, **the comment named one cause and the arm caught all of
+them**. That mismatch is the cheapest signal to grep for in review.
+
+## Rule
+
+1. An error arm either propagates (`?`, `return Err`) or records the failure
+   (`SkippedEntry`, `tracing::warn!`, a `*_failed` flag). It never both
+   swallows the error and continues as if the check had succeeded.
+2. A fallback value must never be the permissive branch of a policy test that
+   follows it. Ask: "if this guess is wrong, does the next `if` still gate?"
+   For an enum, the fallback is the most restrictive variant — a kind that
+   cannot be classified is `Symlink`, not `Dir`.
+3. `Option` as a return type must mean one thing. If `None` can mean both
+   "legitimately absent" and "could not determine", return `Result<Option<T>>`
+   and let the caller tell them apart.
+4. A comment above a match arm states every cause the arm catches, not the one
+   that motivated it. `Err(_) => // no commits yet` is wrong when the arm also
+   swallows a missing binary.
+5. Fail closed deliberately and say so, as these already do:
+   - `path_policy.rs`: `is_procfs(fd).unwrap_or(true)` — unknown counts as
+     procfs, so it is refused.
+   - `safety.rs`: an unreadable approvals file yields an empty set, so the run
+     prompts *more*, never less.
+   - `mcp.rs`: a root the authority refuses is skipped, never substituted.
+
+## Not this rule
+
+Absent configuration is not a failed check. `Option::map(...).unwrap_or(true)`
+where the `None` arm means "no filter was supplied" is correct and common here
+(`run_policy::effective`, `index::path_matches_filters`, `Session`'s
+`relocated`). The rule is about discarded `Result`s, not absent `Option`s.
+
+Mutex poison recovery (`unwrap_or_else(|p| p.into_inner())`) is a separate,
+deliberate, codebase-wide choice. Leave it alone.

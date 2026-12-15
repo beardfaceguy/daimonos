@@ -13,8 +13,9 @@ Cross-tool guidance for AI coding agents working in this repository.
    planned. Most active work lives in project **30 (`daimonos working code`)**.
    Understand the project state before touching the codebase.
 3. Check `.cursor/rules/` — scoped rule files (bounded collections,
-   configurable limits, env inheritance, no thread-spawn in callbacks,
-   resource lifecycle, full-lifecycle tests, repowise).
+   configurable limits, env inheritance, fail-closed fallbacks, no
+   thread-spawn in callbacks, resource lifecycle, full-lifecycle tests,
+   benchmark lineage, repowise).
 4. Check `.cursor/strategies/` — Rust collection patterns, memory-safety
    checklist, testing strategies.
 5. Check `docs/` for technical specs, and `docs/adr/` for the accepted
@@ -167,8 +168,10 @@ daimonos/
 ├── .cursor/
 │   ├── rules/                     # Scoped rule files (bounded collections,
 │   │                              #   configurable limits, env inheritance,
-│   │                              #   no thread-spawn in callbacks, resource
-│   │                              #   lifecycle, full-lifecycle tests, repowise)
+│   │                              #   fail-closed fallbacks, no thread-spawn in
+│   │                              #   callbacks, resource lifecycle,
+│   │                              #   full-lifecycle tests, benchmark lineage,
+│   │                              #   repowise)
 │   └── strategies/                # Rust collection patterns, memory-safety
 │                                  #   checklist, testing strategies
 ├── .git-hooks/                    # Repo hooks (_index-sync refreshes
