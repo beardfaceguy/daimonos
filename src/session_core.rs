@@ -1052,9 +1052,23 @@ impl SessionCore {
         let _ = self.events.emit(SessionEvent::TurnStatusChanged {
             status: crate::session_protocol::TurnStatus::Running,
         });
+        // #1741: the log carried no turn-lifecycle events at all, so a hung
+        // turn could not be dated from it and a user-visible
+        // `[turn interrupted]` produced no line anywhere.
+        let session_id = self
+            .persistence
+            .as_ref()
+            .map(|persistence| persistence.session_id.clone());
+        tracing::info!(
+            target: "daimonos::session_core",
+            event = "turn_started",
+            session_id = session_id.as_deref().unwrap_or("unknown"),
+            "turn started"
+        );
         Ok(SessionTurn {
             active,
             events: &self.events,
+            session_id,
         })
     }
 
@@ -2126,6 +2140,9 @@ pub(crate) fn align_client_user_message_ids(ids: &mut Vec<String>, user_turn_cou
 pub struct SessionTurn<'a> {
     active: ActiveTurn<'a>,
     events: &'a SessionEventRouter,
+    /// For the turn-lifecycle log only (#1741). `None` when the session is not
+    /// persisted, which is the one case that has no id to report.
+    session_id: Option<String>,
 }
 
 impl SessionTurn<'_> {
@@ -2151,11 +2168,20 @@ impl Drop for SessionTurn<'_> {
         // Which terminal event depends on how the turn ended. Emitting `Idle`
         // unconditionally left a cancelled turn indistinguishable from a
         // completed one in the canonical stream.
-        let status = if self.active.is_cancelled() {
-            crate::session_protocol::TurnStatus::Cancelled
+        let (status, label) = if self.active.is_cancelled() {
+            (crate::session_protocol::TurnStatus::Cancelled, "cancelled")
         } else {
-            crate::session_protocol::TurnStatus::Idle
+            (crate::session_protocol::TurnStatus::Idle, "idle")
         };
+        // #1741: paired with `turn_started`. The label is spelled out rather
+        // than derived from the enum's Debug so the log reads in one case.
+        tracing::info!(
+            target: "daimonos::session_core",
+            event = "turn_ended",
+            session_id = self.session_id.as_deref().unwrap_or("unknown"),
+            status = label,
+            "turn ended"
+        );
         if let Err(error) = self.events.emit(SessionEvent::TurnStatusChanged { status }) {
             tracing::error!(
                 target: "daimonos::session_core",
@@ -4105,6 +4131,7 @@ mod tests {
             let turn = SessionTurn {
                 active,
                 events: &router,
+                session_id: None,
             };
             // Mirrors SessionCore::cancel_turn: mark cancelled, emit Cancelling,
             // then signal — so Cancelling precedes the unwind it causes.
@@ -4153,6 +4180,7 @@ mod tests {
             let turn = SessionTurn {
                 active,
                 events: &router,
+                session_id: None,
             };
             assert!(
                 turn.mark_completed(),
@@ -4186,6 +4214,7 @@ mod tests {
             let turn = SessionTurn {
                 active,
                 events: &router,
+                session_id: None,
             };
             let cancelling = || {
                 let _ = router.emit(SessionEvent::TurnStatusChanged {
@@ -4223,6 +4252,7 @@ mod tests {
             let _turn = SessionTurn {
                 active,
                 events: &router,
+                session_id: None,
             };
         }
 
@@ -4252,6 +4282,7 @@ mod tests {
             let turn = SessionTurn {
                 active,
                 events: &router,
+                session_id: None,
             };
             let _ = router.emit(SessionEvent::AssistantDelta {
                 text: "partial".to_string(),
@@ -5587,5 +5618,455 @@ mod tests {
                 .await
         );
         assert!(writer.catalog().row("session-1").unwrap().unwrap().deleted);
+    }
+
+    /// vikunja #1741: when the provider's retry and resume budgets are spent,
+    /// the turn has to reach a terminal state. The agent loop's own
+    /// `error_resume_budget_exhausts_and_surfaces` proves it returns
+    /// `StopReason::Error`; nothing proved the session core turns that into an
+    /// `Errored` outcome and a terminal `TurnStatus`. The reported symptom is a
+    /// TUI left on `running…` for good, so the timeout is part of the
+    /// assertion: a hang must fail this test rather than stall the suite.
+    #[tokio::test]
+    async fn exhausted_provider_budgets_end_the_turn_instead_of_hanging() {
+        struct AlwaysTransient;
+        #[async_trait::async_trait]
+        impl crate::providers::LlmProvider for AlwaysTransient {
+            async fn complete(
+                &self,
+                _context: &crate::providers::Context,
+                _options: &crate::providers::CompleteOpts,
+            ) -> crate::providers::LlmResponse {
+                crate::providers::LlmResponse {
+                    retryable: true,
+                    content: vec![],
+                    stop_reason: crate::providers::StopReason::Error,
+                    error_message: Some(
+                        "error sending request for url (https://example.invalid/v1)".to_string(),
+                    ),
+                    context_overflow: false,
+                    usage: crate::providers::Usage::default(),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = std::sync::Arc::new(crate::config::Config::default());
+        let tool_session = crate::session::Session::new(dir.path().to_path_buf(), config);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_for_handler = std::sync::Arc::clone(&seen);
+        let events = std::sync::Arc::new(SessionEventRouter::new(Some(std::sync::Arc::new(
+            move |_sequence, event| {
+                seen_for_handler
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(event);
+            },
+        ))));
+        let approvals = std::sync::Arc::new(ApprovalBroker::new(false));
+        let lifecycle = std::sync::Arc::new(CanonicalToolLifecycle::new(
+            std::sync::Arc::clone(&events),
+            std::sync::Arc::clone(&approvals),
+            std::sync::Arc::new(crate::safety::SafetyPolicy::default()),
+            4,
+        ));
+        let core = SessionCore::new(
+            crate::agent::AgentSession::new(
+                Box::new(AlwaysTransient),
+                tool_session,
+                crate::agent::AgentConfig {
+                    opts: crate::providers::CompleteOpts {
+                        model: "test-model".to_string(),
+                        ..crate::providers::CompleteOpts::default()
+                    },
+                    // Spend both budgets immediately: no in-generation retries
+                    // and one turn-level resume, with no backoff to wait on.
+                    provider_retry: crate::agent::ProviderRetryConfig {
+                        max_attempts: 0,
+                        base_delay: std::time::Duration::ZERO,
+                        failover_models: vec![],
+                    },
+                    error_resume_budget: Some(1),
+                    ..crate::agent::AgentConfig::default()
+                },
+            ),
+            "test-model".to_string(),
+            dir.path().to_path_buf(),
+            crate::config::AgentSkillsConfig::default(),
+            SessionCompaction::new(None, false),
+            HashMap::new(),
+            approvals,
+            None,
+            std::sync::Arc::clone(&events),
+            lifecycle,
+        );
+
+        let execution = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            core.prompt(
+                crate::providers::Message::user("What is the status?"),
+                "What is the status?".to_string(),
+                Some("request-1".to_string()),
+                None,
+                || {},
+                canonical_assistant_outcome,
+            ),
+        )
+        .await
+        .expect("a spent budget must end the turn, not hang it")
+        .expect("the prompt itself must not fail");
+        assert!(matches!(
+            execution.outcome,
+            SessionPromptOutcome::Completed(_)
+        ));
+
+        let seen = seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            seen.iter().any(|event| matches!(
+                event,
+                SessionEvent::AssistantDone {
+                    outcome: crate::session_protocol::AssistantOutcome::Errored { .. }
+                }
+            )),
+            "the failure has to reach the frontend as an outcome: {seen:?}"
+        );
+        let last_status = seen
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::TurnStatusChanged { status } => Some(*status),
+                _ => None,
+            })
+            .next_back()
+            .expect("the turn must publish a status");
+        assert_eq!(
+            last_status,
+            crate::session_protocol::TurnStatus::Idle,
+            "the turn must not rest on Running: {seen:?}"
+        );
+    }
+
+    /// vikunja #1741, the variant the report flagged as a possible
+    /// contributing factor: the hang followed an interrupted turn, so the
+    /// failure path may only break once an interrupt has left state behind.
+    /// Same assertion as the clean case — the turn must reach `Idle`.
+    #[tokio::test]
+    async fn exhausted_budgets_end_the_turn_even_after_an_interrupt() {
+        /// Call 1 parks until released, so it can be interrupted mid-flight.
+        /// Every later call is a transient connection-level failure.
+        struct ParkThenTransient {
+            calls: std::sync::Mutex<u32>,
+            release: std::sync::Arc<tokio::sync::Notify>,
+        }
+        #[async_trait::async_trait]
+        impl crate::providers::LlmProvider for ParkThenTransient {
+            async fn complete(
+                &self,
+                _context: &crate::providers::Context,
+                _options: &crate::providers::CompleteOpts,
+            ) -> crate::providers::LlmResponse {
+                let first = {
+                    let mut calls = self
+                        .calls
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *calls += 1;
+                    *calls == 1
+                };
+                if first {
+                    self.release.notified().await;
+                }
+                crate::providers::LlmResponse {
+                    retryable: true,
+                    content: vec![],
+                    stop_reason: crate::providers::StopReason::Error,
+                    error_message: Some(
+                        "error sending request for url (https://example.invalid/v1)".to_string(),
+                    ),
+                    context_overflow: false,
+                    usage: crate::providers::Usage::default(),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = std::sync::Arc::new(crate::config::Config::default());
+        let tool_session = crate::session::Session::new(dir.path().to_path_buf(), config);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_for_handler = std::sync::Arc::clone(&seen);
+        let events = std::sync::Arc::new(SessionEventRouter::new(Some(std::sync::Arc::new(
+            move |_sequence, event| {
+                seen_for_handler
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(event);
+            },
+        ))));
+        let approvals = std::sync::Arc::new(ApprovalBroker::new(false));
+        let lifecycle = std::sync::Arc::new(CanonicalToolLifecycle::new(
+            std::sync::Arc::clone(&events),
+            std::sync::Arc::clone(&approvals),
+            std::sync::Arc::new(crate::safety::SafetyPolicy::default()),
+            4,
+        ));
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let core = std::sync::Arc::new(SessionCore::new(
+            crate::agent::AgentSession::new(
+                Box::new(ParkThenTransient {
+                    calls: std::sync::Mutex::new(0),
+                    release: std::sync::Arc::clone(&release),
+                }),
+                tool_session,
+                crate::agent::AgentConfig {
+                    opts: crate::providers::CompleteOpts {
+                        model: "test-model".to_string(),
+                        ..crate::providers::CompleteOpts::default()
+                    },
+                    provider_retry: crate::agent::ProviderRetryConfig {
+                        max_attempts: 0,
+                        base_delay: std::time::Duration::ZERO,
+                        failover_models: vec![],
+                    },
+                    error_resume_budget: Some(1),
+                    ..crate::agent::AgentConfig::default()
+                },
+            ),
+            "test-model".to_string(),
+            dir.path().to_path_buf(),
+            crate::config::AgentSkillsConfig::default(),
+            SessionCompaction::new(None, false),
+            HashMap::new(),
+            approvals,
+            None,
+            std::sync::Arc::clone(&events),
+            lifecycle,
+        ));
+
+        // Turn one: in flight, then interrupted by the user.
+        let first_core = std::sync::Arc::clone(&core);
+        let first = tokio::spawn(async move {
+            first_core
+                .prompt(
+                    crate::providers::Message::user("first"),
+                    "first".to_string(),
+                    Some("request-1".to_string()),
+                    None,
+                    || {},
+                    canonical_assistant_outcome,
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !core.turn_is_active() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the first turn must start");
+        assert!(core.cancel_turn(), "the active turn must be cancellable");
+        release.notify_waiters();
+        let interrupted = tokio::time::timeout(std::time::Duration::from_secs(10), first)
+            .await
+            .expect("the interrupted turn must unwind")
+            .expect("the first task must not panic")
+            .expect("an interrupt is not a prompt failure");
+        assert!(matches!(
+            interrupted.outcome,
+            SessionPromptOutcome::Cancelled
+        ));
+
+        // Turn two: the provider is down and both budgets are spent.
+        let execution = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            core.prompt(
+                crate::providers::Message::user("What is the status?"),
+                "What is the status?".to_string(),
+                Some("request-2".to_string()),
+                None,
+                || {},
+                canonical_assistant_outcome,
+            ),
+        )
+        .await
+        .expect("a spent budget after an interrupt must end the turn, not hang it")
+        .expect("the prompt itself must not fail");
+        assert!(matches!(
+            execution.outcome,
+            SessionPromptOutcome::Completed(_)
+        ));
+
+        let seen = seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let last_status = seen
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::TurnStatusChanged { status } => Some(*status),
+                _ => None,
+            })
+            .next_back()
+            .expect("the turn must publish a status");
+        assert_eq!(
+            last_status,
+            crate::session_protocol::TurnStatus::Idle,
+            "the turn must not rest on Running after an interrupt: {seen:?}"
+        );
+    }
+
+    /// Install a permissive global subscriber once per test process.
+    ///
+    /// tracing caches callsite interest process-wide, and `NoSubscriber`
+    /// reports every callsite disabled. So any sibling test that reaches a
+    /// callsite while no subscriber is installed caches `Interest::never()`
+    /// for the whole process, and a later thread-local capture sees nothing —
+    /// which is exactly how this assertion failed in the full suite while
+    /// passing alone. A permissive global keeps registration enabled; a
+    /// thread-local `set_default` still takes precedence for the capture.
+    fn enable_tracing_callsites() {
+        static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        ONCE.get_or_init(|| {
+            use tracing_subscriber::layer::SubscriberExt;
+            let permissive =
+                tracing_subscriber::registry().with(tracing_subscriber::filter::LevelFilter::TRACE);
+            let _ = tracing::subscriber::set_global_default(permissive);
+        });
+    }
+
+    /// Collect the fields of every event with this target and `event` name.
+    #[derive(Clone)]
+    struct TurnEventCapture {
+        seen: Arc<StdMutex<Vec<std::collections::BTreeMap<String, String>>>>,
+    }
+
+    impl TurnEventCapture {
+        fn new() -> Self {
+            Self {
+                seen: Arc::new(StdMutex::new(Vec::new())),
+            }
+        }
+
+        /// `(event, session_id, status)` for each captured turn-lifecycle line.
+        fn lines(&self) -> Vec<(String, String, String)> {
+            self.seen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .map(|fields| {
+                    (
+                        fields.get("event").cloned().unwrap_or_default(),
+                        fields.get("session_id").cloned().unwrap_or_default(),
+                        fields.get("status").cloned().unwrap_or_default(),
+                    )
+                })
+                .collect()
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TurnEventCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() != "daimonos::session_core" {
+                return;
+            }
+            #[derive(Default)]
+            struct Visitor(std::collections::BTreeMap<String, String>);
+            impl tracing::field::Visit for Visitor {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.0.insert(field.name().to_string(), value.to_string());
+                }
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.insert(
+                        field.name().to_string(),
+                        format!("{value:?}").trim_matches('"').to_string(),
+                    );
+                }
+            }
+            let mut visitor = Visitor::default();
+            event.record(&mut visitor);
+            let is_turn_event = visitor
+                .0
+                .get("event")
+                .is_some_and(|name| name == "turn_started" || name == "turn_ended");
+            if is_turn_event {
+                self.seen
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(visitor.0);
+            }
+        }
+    }
+
+    fn lifecycle_test_core(cwd: &std::path::Path) -> Arc<SessionCore> {
+        let persistence = SessionPersistence::new(
+            "session-lifecycle",
+            SessionStore::new(cwd.join("sessions")),
+            PersistenceRetryPolicy::single_attempt(),
+        );
+        persistence_test_core(cwd, persistence)
+    }
+
+    /// vikunja #1741: the log carried no turn-lifecycle events at all, so the
+    /// hang could not even be dated from it — a user-visible `[turn
+    /// interrupted]` produced no line. A turn must record that it started and
+    /// how it ended, against its session id.
+    #[tokio::test]
+    async fn a_turn_logs_its_start_and_its_terminal_status() {
+        use tracing_subscriber::layer::SubscriberExt;
+        enable_tracing_callsites();
+        let capture = TurnEventCapture::new();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let guard = tracing::subscriber::set_default(subscriber);
+
+        let directory = tempfile::tempdir().unwrap();
+        let core = lifecycle_test_core(directory.path());
+        drop(core.begin_turn().expect("a fresh core has no active turn"));
+        drop(guard);
+
+        assert_eq!(
+            capture.lines(),
+            vec![
+                (
+                    "turn_started".to_string(),
+                    "session-lifecycle".to_string(),
+                    String::new()
+                ),
+                (
+                    "turn_ended".to_string(),
+                    "session-lifecycle".to_string(),
+                    "idle".to_string()
+                ),
+            ]
+        );
+    }
+
+    /// An interrupted turn has to be distinguishable in the log from one that
+    /// ran to completion; that is the case the report could not date.
+    #[tokio::test]
+    async fn an_interrupted_turn_logs_a_cancelled_terminal_status() {
+        use tracing_subscriber::layer::SubscriberExt;
+        enable_tracing_callsites();
+        let capture = TurnEventCapture::new();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let guard = tracing::subscriber::set_default(subscriber);
+
+        let directory = tempfile::tempdir().unwrap();
+        let core = lifecycle_test_core(directory.path());
+        let turn = core.begin_turn().expect("a fresh core has no active turn");
+        assert!(core.cancel_turn(), "the active turn must be cancellable");
+        drop(turn);
+        drop(guard);
+
+        assert_eq!(
+            capture.lines().last().cloned(),
+            Some((
+                "turn_ended".to_string(),
+                "session-lifecycle".to_string(),
+                "cancelled".to_string()
+            )),
+        );
     }
 }
