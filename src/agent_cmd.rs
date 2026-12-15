@@ -102,12 +102,17 @@ pub struct RunReport {
 /// Token usage of this invocation only, with the `agent_runs` column names.
 #[derive(Debug, serde::Serialize)]
 pub struct ReportUsage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
+    /// `null` when the provider reported no count, a number when it did —
+    /// including a reported `0`. An omitted usage frame must not read as a
+    /// measured zero (vikunja #1734); ADR-041 removed the dollar figure that
+    /// used to contradict one.
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
     pub reasoning_output_tokens: Option<u64>,
+    /// Bytes daimonos itself counted, so always known.
     pub thinking_bytes: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -165,12 +170,12 @@ impl RunReport {
             final_text,
             turns,
             usage: ReportUsage {
-                input_tokens: result.usage.input,
-                output_tokens: result.usage.output,
+                input_tokens: result.usage.reported_input_tokens(),
+                output_tokens: result.usage.reported_output_tokens(),
                 reasoning_output_tokens: result.usage.reasoning_output,
                 thinking_bytes: result.usage.thinking_bytes,
-                cache_read_tokens: result.usage.cache_read,
-                cache_write_tokens: result.usage.cache_write,
+                cache_read_tokens: result.usage.reported_cache_read(),
+                cache_write_tokens: result.usage.reported_cache_write(),
             },
             evidence: ReportEvidence { status },
             duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
@@ -1556,12 +1561,15 @@ mod tests {
         response.usage = Usage {
             prompt_reported: true,
             input: 11,
+            output_reported: true,
             output: 7,
             reasoning_output: Some(3),
             // The loop replaces this value with the bytes that the provider
             // streamed as thinking. This mock streams none.
             thinking_bytes: 5,
+            cache_read_reported: true,
             cache_read: 13,
+            cache_write_reported: true,
             cache_write: 17,
         };
         let provider = MockProvider::new(vec![response]);
@@ -1605,6 +1613,82 @@ mod tests {
         );
         assert!(doc["evidence"]["status"].is_string());
         assert!(doc["duration_ms"].is_u64());
+    }
+
+    #[tokio::test]
+    async fn output_json_reports_unreported_usage_as_null_not_zero() {
+        // vikunja #1734 / #1708: a gateway that omits the usage frame must not
+        // read downstream as a model that produced nothing. Konzern's reader
+        // treats `null` as unknown and `0` as measured, and since ADR-041 made
+        // tokens the only unit of judgement there is no dollar figure left to
+        // contradict a fabricated zero.
+        let dir = tempfile::tempdir().unwrap();
+        let mut response = end_turn_with_text("all good");
+        response.usage = Usage::default();
+        let provider = MockProvider::new(vec![response]);
+        let mut a = args("go");
+        a.model = Some("mock-model".to_string());
+        let mut out = Vec::new();
+        run_agent_with(
+            &provider,
+            dir.path(),
+            hermetic_cfg(),
+            a,
+            json_options(),
+            &mut out,
+        )
+        .await
+        .unwrap();
+
+        let doc = single_json_document(&out);
+        let null = serde_json::Value::Null;
+        assert_eq!(doc["usage"]["input_tokens"], null, "unreported input");
+        assert_eq!(doc["usage"]["output_tokens"], null, "unreported output");
+        assert_eq!(doc["usage"]["cache_read_tokens"], null, "unreported reads");
+        assert_eq!(
+            doc["usage"]["cache_write_tokens"], null,
+            "unreported writes"
+        );
+    }
+
+    #[tokio::test]
+    async fn output_json_reports_a_measured_zero_as_zero() {
+        // The other half of the distinction: a provider that reported zeros
+        // must still render as 0, never as null.
+        let dir = tempfile::tempdir().unwrap();
+        let mut response = end_turn_with_text("all good");
+        response.usage = Usage {
+            prompt_reported: true,
+            input: 0,
+            output_reported: true,
+            output: 0,
+            reasoning_output: None,
+            thinking_bytes: 0,
+            cache_read_reported: true,
+            cache_read: 0,
+            cache_write_reported: true,
+            cache_write: 0,
+        };
+        let provider = MockProvider::new(vec![response]);
+        let mut a = args("go");
+        a.model = Some("mock-model".to_string());
+        let mut out = Vec::new();
+        run_agent_with(
+            &provider,
+            dir.path(),
+            hermetic_cfg(),
+            a,
+            json_options(),
+            &mut out,
+        )
+        .await
+        .unwrap();
+
+        let doc = single_json_document(&out);
+        assert_eq!(doc["usage"]["input_tokens"], 0);
+        assert_eq!(doc["usage"]["output_tokens"], 0);
+        assert_eq!(doc["usage"]["cache_read_tokens"], 0);
+        assert_eq!(doc["usage"]["cache_write_tokens"], 0);
     }
 
     #[tokio::test]
@@ -1665,10 +1749,13 @@ mod tests {
         response.usage = Usage {
             prompt_reported: true,
             input: 101,
+            output_reported: true,
             output: 23,
             reasoning_output: Some(4),
             thinking_bytes: 0,
+            cache_read_reported: true,
             cache_read: 3000,
+            cache_write_reported: true,
             cache_write: 200,
         };
         let provider = MockProvider::new(vec![response]);

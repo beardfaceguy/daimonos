@@ -178,11 +178,11 @@ struct AnthropicUsage {
     #[serde(default)]
     input_tokens: Option<u64>,
     #[serde(default)]
-    output_tokens: u64,
+    output_tokens: Option<u64>,
     #[serde(default)]
-    cache_read_input_tokens: u64,
+    cache_read_input_tokens: Option<u64>,
     #[serde(default)]
-    cache_creation_input_tokens: u64,
+    cache_creation_input_tokens: Option<u64>,
 }
 
 // --- Pure conversion helpers ---
@@ -191,11 +191,14 @@ fn map_usage(raw: AnthropicUsage) -> Usage {
     Usage {
         prompt_reported: raw.input_tokens.is_some(),
         input: raw.input_tokens.unwrap_or_default(),
-        output: raw.output_tokens,
+        output_reported: raw.output_tokens.is_some(),
+        output: raw.output_tokens.unwrap_or_default(),
         reasoning_output: None,
         thinking_bytes: 0,
-        cache_read: raw.cache_read_input_tokens,
-        cache_write: raw.cache_creation_input_tokens,
+        cache_read_reported: raw.cache_read_input_tokens.is_some(),
+        cache_read: raw.cache_read_input_tokens.unwrap_or_default(),
+        cache_write_reported: raw.cache_creation_input_tokens.is_some(),
+        cache_write: raw.cache_creation_input_tokens.unwrap_or_default(),
     }
 }
 
@@ -631,7 +634,7 @@ impl StreamState {
                     self.stop_reason = Some(sr.to_string());
                 }
                 if let Some(out) = data["usage"]["output_tokens"].as_u64() {
-                    self.usage.output_tokens = out;
+                    self.usage.output_tokens = Some(out);
                 }
             }
             _ => {}
@@ -1014,9 +1017,9 @@ mod tests {
     fn map_usage_tokens_pass_through() {
         let raw = AnthropicUsage {
             input_tokens: Some(1_000),
-            output_tokens: 500,
-            cache_read_input_tokens: 2_000,
-            cache_creation_input_tokens: 100,
+            output_tokens: Some(500),
+            cache_read_input_tokens: Some(2_000),
+            cache_creation_input_tokens: Some(100),
         };
         let u = map_usage(raw);
         assert_eq!(u.input, 1_000);
@@ -1035,9 +1038,9 @@ mod tests {
         // the full window occupancy.
         let raw = AnthropicUsage {
             input_tokens: Some(1_000),
-            output_tokens: 500,
-            cache_read_input_tokens: 2_000,
-            cache_creation_input_tokens: 100,
+            output_tokens: Some(500),
+            cache_read_input_tokens: Some(2_000),
+            cache_creation_input_tokens: Some(100),
         };
         let u = map_usage(raw);
         assert_eq!(u.prompt_tokens(), 3_100);
@@ -1476,9 +1479,9 @@ mod tests {
     fn map_usage_maps_every_token_field() {
         let raw = AnthropicUsage {
             input_tokens: Some(11),
-            output_tokens: 22,
-            cache_read_input_tokens: 33,
-            cache_creation_input_tokens: 44,
+            output_tokens: Some(22),
+            cache_read_input_tokens: Some(33),
+            cache_creation_input_tokens: Some(44),
         };
         let u = map_usage(raw);
         assert_eq!(

@@ -1383,10 +1383,13 @@ mod tests {
                     usage: Usage {
                         prompt_reported: true,
                         input: 100,
+                        output_reported: true,
                         output: 20,
                         reasoning_output: None,
                         thinking_bytes: 7,
+                        cache_read_reported: true,
                         cache_read: 30,
+                        cache_write_reported: true,
                         cache_write: 10,
                     },
                 });
@@ -1852,10 +1855,13 @@ mod tests {
                         usage: Usage {
                             prompt_reported: true,
                             input: 10,
+                            output_reported: true,
                             output: 5,
                             reasoning_output: None,
                             thinking_bytes: 0,
+                            cache_read_reported: true,
                             cache_read: 0,
+                            cache_write_reported: true,
                             cache_write: 0,
                         },
                     });
@@ -2040,10 +2046,13 @@ mod tests {
             usage: Usage {
                 prompt_reported: true,
                 input: 100,
+                output_reported: true,
                 output: 20,
                 reasoning_output: None,
                 thinking_bytes: 0,
+                cache_read_reported: true,
                 cache_read: 0,
+                cache_write_reported: true,
                 cache_write: 0,
             },
         }
