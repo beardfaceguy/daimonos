@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
 ### Added
 
 - The local container accepts a caller-selected workspace and MCP arguments. `daimonos --version` reports its package, source revision, and independent tool-contract version.
