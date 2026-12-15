@@ -42,6 +42,11 @@ skip_extensions = [
 max_symlinks = 40
 # Maximum bytes in one symlink target.
 max_symlink_target_bytes = 65536
+# Total openat2 attempts for one confined path resolution. The kernel reports
+# EAGAIN when a concurrent rename or mount means it cannot prove a `..`
+# traversal stayed beneath the root, and documents the call as retryable;
+# surfacing that errno masks the real policy verdict. 0 still makes one attempt.
+max_resolve_retries = 5
 
 [reviewer.audit]
 # Caller-requested local run audit (WP08, FR-04; enabled with --audit-path).

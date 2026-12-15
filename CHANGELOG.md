@@ -16,6 +16,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- Confined path resolution retries a kernel resolution race instead of
+  surfacing it as a refusal. `openat2(2)` fails with `EAGAIN` when a
+  concurrent rename or mount means it cannot prove a `..` traversal stayed
+  beneath the root, and documents the call as retryable; nothing retried it,
+  and the errno fell through to a generic `path_read_failed`. That masked the
+  real policy verdict — an escaping symlink was reported as an I/O error
+  rather than `symlink_refused` — non-deterministically, under load. Every
+  `openat2` call site now retries up to `[reviewer.tool_limits]
+  max_resolve_retries` times in all (default 5), and a spent budget says so
+  instead of reading as an unreadable path (vikunja #1742).
+
 - `git_read show_file` now applies `--tool-input-bytes` to the full pinned blob even without a digest. Other Git reads refuse input or entry budgets they cannot enforce. Calls without those limits keep their previous behavior.
 - Startup `cargo` availability probe no longer installs a Rust toolchain. The
   probe now sets `RUSTUP_AUTO_INSTALL=0`, so inside a project that pins a

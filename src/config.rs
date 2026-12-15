@@ -84,6 +84,10 @@ impl GitReadConfig {
 pub struct ToolLimitsConfig {
     pub max_symlinks: u32,
     pub max_symlink_target_bytes: usize,
+    /// Total `openat2` attempts for one confined resolution before a kernel
+    /// resolution race (EAGAIN) is surfaced. See `path_policy` and vikunja
+    /// #1742. A value below 2 never retries; 0 still makes one attempt.
+    pub max_resolve_retries: u32,
 }
 
 impl Default for ToolLimitsConfig {
@@ -91,6 +95,7 @@ impl Default for ToolLimitsConfig {
         Self {
             max_symlinks: 40,
             max_symlink_target_bytes: 65536,
+            max_resolve_retries: 5,
         }
     }
 }
@@ -218,6 +223,7 @@ impl Config {
             max_walk_entries: self.index.max_walk_entries,
             max_symlinks: self.reviewer.tool_limits.max_symlinks,
             max_symlink_target_bytes: self.reviewer.tool_limits.max_symlink_target_bytes,
+            max_resolve_retries: self.reviewer.tool_limits.max_resolve_retries,
         }
     }
 }
