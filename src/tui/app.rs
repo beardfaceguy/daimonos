@@ -27,6 +27,32 @@ use super::terminal::{install_panic_hook, TerminalGuard};
 
 const RENDER_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Gates the periodic render tick on whether anything actually changed.
+///
+/// The tick exists only to coalesce streaming session updates into a bounded
+/// redraw cadence — every terminal-input path draws immediately and does not
+/// rely on it. Rendering is a pure function of session state, with no
+/// animation, so a tick with no session update since the last draw would
+/// repaint an identical frame. Doing that 20 times a second cost ~50% of a
+/// core on an idle 90-message session (vikunja #1741).
+#[derive(Default)]
+struct RenderGate {
+    dirty: bool,
+}
+
+impl RenderGate {
+    /// Record that session state changed and a redraw is owed.
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Whether this tick must draw, clearing the debt. Several updates
+    /// arriving between two ticks collapse into a single draw.
+    fn take_due(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+}
+
 /// Runtime inputs resolved before entering raw terminal mode.
 pub struct TuiOptions {
     pub initial_prompt: Option<String>,
@@ -223,6 +249,7 @@ async fn run_event_loop(
     let mut terminal_events = EventStream::new();
     let mut render_tick = tokio::time::interval(RENDER_INTERVAL);
     render_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut render_gate = RenderGate::default();
     render_tick.tick().await;
     draw_tui(terminal, composer, scroll, no_color, session, mode)?;
     loop {
@@ -248,7 +275,7 @@ async fn run_event_loop(
         let event = match input {
             LoopInput::Session(update) => {
                 match update {
-                    TuiSessionUpdate::Updated => {}
+                    TuiSessionUpdate::Updated => render_gate.mark_dirty(),
                     TuiSessionUpdate::Failed(message) => {
                         anyhow::bail!("{message}");
                     }
@@ -261,7 +288,9 @@ async fn run_event_loop(
             LoopInput::Terminal(event) => event?,
             LoopInput::TerminalClosed => return Ok(TuiExit::Detach),
             LoopInput::Render => {
-                draw_tui(terminal, composer, scroll, no_color, session, mode)?;
+                if render_gate.take_due() {
+                    draw_tui(terminal, composer, scroll, no_color, session, mode)?;
+                }
                 continue;
             }
         };
@@ -668,6 +697,48 @@ fn accepts_key(key: KeyEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// vikunja #1741: an idle session must not redraw. The periodic render
+    /// tick exists only to coalesce streaming session updates — every input
+    /// path draws immediately — so a tick with no update since the last draw
+    /// has nothing to show.
+    #[test]
+    fn idle_render_tick_does_not_draw() {
+        let mut gate = RenderGate::default();
+
+        assert!(
+            !gate.take_due(),
+            "a tick with no session update must not draw"
+        );
+        assert!(!gate.take_due(), "and must keep not drawing while idle");
+    }
+
+    #[test]
+    fn a_session_update_arms_exactly_one_draw() {
+        let mut gate = RenderGate::default();
+
+        gate.mark_dirty();
+
+        assert!(gate.take_due(), "the tick after an update must draw");
+        assert!(
+            !gate.take_due(),
+            "the next tick must not redraw the same state"
+        );
+    }
+
+    /// Several updates between two ticks collapse into one draw: that
+    /// coalescing is the render tick's whole purpose.
+    #[test]
+    fn updates_between_ticks_coalesce_into_one_draw() {
+        let mut gate = RenderGate::default();
+
+        gate.mark_dirty();
+        gate.mark_dirty();
+        gate.mark_dirty();
+
+        assert!(gate.take_due());
+        assert!(!gate.take_due());
+    }
 
     #[test]
     fn composer_key_mapping_navigates_and_edits_at_cursor() {
