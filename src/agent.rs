@@ -1974,16 +1974,12 @@ async fn run_inner(
                             Err(poisoned) => poisoned.into_inner().clone(),
                         };
                         total_usage = accumulate_usage(total_usage, subcall_spend);
-                        let (content, is_error) = match script_result {
-                            Ok(result) => {
-                                let mut response = serde_json::json!({ "result": result.value });
-                                if !result.logs.is_empty() {
-                                    response["logs"] = serde_json::json!(result.logs);
-                                }
-                                (response.to_string(), false)
-                            }
-                            Err(error) => (error, true),
-                        };
+                        // #1751: one converter, not two. This was a verbatim
+                        // copy of the MCP one, and a partial result had to be
+                        // marked an error in both — a drift that would have made
+                        // a failed script read as a success on this path alone.
+                        let (content, is_error) =
+                            crate::mcp::script_result_to_content(script_result);
                         let outcome = ToolOutcome {
                             request_tokens_est: crate::analytics::estimate_tokens(request_chars),
                             response_tokens_est: crate::analytics::estimate_tokens(content.len()),
