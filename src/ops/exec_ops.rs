@@ -616,6 +616,7 @@ async fn capture_exec(
             if !filtered.err.is_empty() {
                 resp["err"] = json!(cap_output(&filtered.err, max));
             }
+            note_retired_descendants(&mut resp, output.retired_descendants);
             return Response::ok(resp)
                 .filter_applied()
                 .with_unfiltered_chars(raw_chars);
@@ -630,7 +631,33 @@ async fn capture_exec(
     if !err_trimmed.is_empty() {
         resp["err"] = json!(cap_output(err_trimmed, max));
     }
+    note_retired_descendants(&mut resp, output.retired_descendants);
     Response::ok(resp)
+}
+
+/// Report a background job this call destroyed (#1612).
+///
+/// `exec` owns its child's process group and SIGKILLs it at settlement, so a
+/// `nohup ... &` descendant dies moments after the call returns a successful
+/// exit. Without this the result is actively misleading: the agent is handed an
+/// exit code of 0 and a live-looking pid for work that no longer exists, and the
+/// reported case cost a session of debugging before the cause was found.
+///
+/// One helper, called from both success paths. The filtered and unfiltered
+/// branches return separately, and a note added to only one of them would be
+/// absent exactly when output filtering is on, which is the default.
+fn note_retired_descendants(resp: &mut serde_json::Value, retired: bool) {
+    if !retired {
+        return;
+    }
+    resp["retired_descendants"] = json!(true);
+    resp["warn"] = json!(concat!(
+        "this command left a running background process, which was killed when ",
+        "the call returned: exec owns its child's process group for the duration ",
+        "of the call only. Detaching with `nohup`, `&` or `disown` does not ",
+        "survive it. Use the `background` tool to start a job that outlives the ",
+        "call, then poll it",
+    ));
 }
 
 #[cfg(unix)]

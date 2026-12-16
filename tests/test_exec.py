@@ -291,3 +291,63 @@ def test_exec_argv_git_is_verbatim_plugin_passthrough(daimonos):
     content = json.loads(result["content"][0]["text"])
     assert content == {"exit": 0, "out": "first line"}
     assert redirects() == before + 1
+
+
+def test_exec_reports_a_background_process_it_killed(daimonos):
+    """#1612: exec owns its child's process group and SIGKILLs it at settlement,
+    so a detached job dies moments after a successful-looking result. The result
+    said `exit 0` and printed a live pid, which cost a reported session of
+    debugging. It must now say what it destroyed, and name the supported tool."""
+    result = daimonos.call_tool("exec", {
+        "command": "bash",
+        "args": ["-c", "nohup sleep 30 >/dev/null 2>&1 </dev/null & echo pid=$!"],
+    })
+    content = json.loads(result["content"][0]["text"])
+    assert content["exit"] == 0
+    assert content["retired_descendants"] is True, content
+    assert "background" in content["warn"], content["warn"]
+
+
+def test_exec_stays_quiet_when_it_kills_nothing(daimonos):
+    """The other half: an ordinary command must not carry the warning, or it
+    becomes noise on every call and stops being read."""
+    result = daimonos.call_tool("exec", {"command": "echo", "args": ["plain"]})
+    content = json.loads(result["content"][0]["text"])
+    assert content["exit"] == 0
+    assert "retired_descendants" not in content, content
+    assert "warn" not in content, content
+
+
+def test_background_job_outlives_the_call_that_started_it(daimonos):
+    """#1612 part two: the bg/poll/kill opcodes existed but were never exported,
+    so no MCP or agent client had any supported way to run a long job. Starting
+    one must survive a later exec call -- the exact thing `nohup` could not do."""
+    started = daimonos.call_tool("background", {
+        "action": "start",
+        "command": "bash",
+        "args": ["-c", "sleep 2; echo survived > marker.txt"],
+    })
+    pid = json.loads(started["content"][0]["text"])["pid"]
+
+    waited = daimonos.call_tool("exec", {
+        "command": "bash",
+        "args": ["-c", "sleep 4; cat marker.txt 2>/dev/null || echo NO_MARKER"],
+    })
+    assert json.loads(waited["content"][0]["text"])["out"] == "survived"
+
+    polled = daimonos.call_tool("background", {"action": "poll", "pid": pid})
+    assert json.loads(polled["content"][0]["text"])["running"] is False
+
+
+def test_background_kill_stops_a_running_job(daimonos):
+    started = daimonos.call_tool("background", {
+        "action": "start",
+        "command": "sleep",
+        "args": ["60"],
+    })
+    pid = json.loads(started["content"][0]["text"])["pid"]
+    killed = daimonos.call_tool("background", {"action": "kill", "pid": pid})
+    assert json.loads(killed["content"][0]["text"])["ok"] is True
+    gone = daimonos.call_tool("background", {"action": "poll", "pid": pid})
+    assert gone.get("isError") is True, gone
+    assert "no process with pid" in gone["content"][0]["text"], gone

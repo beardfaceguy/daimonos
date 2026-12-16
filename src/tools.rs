@@ -889,6 +889,62 @@ pub fn all_tools() -> Vec<ToolDef> {
             to_request: None,
             context_check: None,
         },
+        // #1612: opcodes 9/10/11 have always implemented background jobs, but
+        // were never exported, so MCP and agent clients had no way to run one.
+        // Consolidated into a single action tool per the repository convention,
+        // to keep the prefix cost of three tools off every request.
+        ToolDef {
+            name: "background",
+            tier: ToolTier::Terse,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["start", "poll", "kill"]},
+                    "command": {"type": "string"},
+                    "args": {"type": "array", "items": {"type": "string"}},
+                    "cwd": {"type": "string"},
+                    "pid": {"type": "integer"}
+                },
+                "required": ["action"]
+            }),
+            to_request: Some(|args| {
+                let action = get_str(args, "action")
+                    .ok_or_else(|| "background requires 'action'".to_string())?;
+                match action.as_str() {
+                    "start" => {
+                        let command = get_str(args, "command")
+                            .ok_or_else(|| "background start requires 'command'".to_string())?;
+                        Ok(Request::Single(Op {
+                            c: protocol::op::BG,
+                            s: Some(command),
+                            a: get_str_array(args, "args"),
+                            q: get_str(args, "cwd"),
+                            ..Default::default()
+                        }))
+                    }
+                    // A pid is not optional for these: defaulting it would act on
+                    // a job the caller never named.
+                    "poll" | "kill" => {
+                        let pid = args
+                            .get("pid")
+                            .and_then(|v| v.as_i64())
+                            .ok_or_else(|| format!("background {action} requires 'pid'"))?;
+                        let opcode = if action == "poll" {
+                            protocol::op::POLL
+                        } else {
+                            protocol::op::KILL
+                        };
+                        Ok(Request::Single(Op {
+                            c: opcode,
+                            n: Some(pid),
+                            ..Default::default()
+                        }))
+                    }
+                    _ => Err(format!("unknown background action: {action}")),
+                }
+            }),
+            context_check: None,
+        },
         ToolDef {
             name: "snapshot",
             tier: ToolTier::Terse,
@@ -1523,6 +1579,61 @@ mod tests {
         std::fs::create_dir(dir.path().join(".kgl")).unwrap();
         assert!(passes_context_check("kgl_query", dir.path()));
         assert!(passes_context_check("kgl_assert", dir.path()));
+    }
+
+    /// #1612: the background job lifecycle existed as opcodes 9/10/11 but was
+    /// never exported, so no MCP or agent client could reach it. `exec` kills
+    /// its child's process group at settlement, which left those clients with no
+    /// supported way to run a long job at all -- and the unsupported way
+    /// (`nohup ... &`) reported success while the work was destroyed.
+    #[test]
+    fn background_tool_maps_each_action_to_its_opcode() {
+        let start = build_request(
+            "background",
+            &json!({"action": "start", "command": "sleep", "args": ["30"]}),
+        )
+        .expect("background must be a registry tool")
+        .expect("start args are valid");
+        match start {
+            Request::Single(op) => {
+                assert_eq!(op.c, protocol::op::BG);
+                assert_eq!(op.s.as_deref(), Some("sleep"));
+                assert_eq!(op.a.as_deref(), Some(&["30".to_string()][..]));
+            }
+            _ => panic!("expected a single op"),
+        }
+
+        for (action, opcode) in [("poll", protocol::op::POLL), ("kill", protocol::op::KILL)] {
+            let req = build_request("background", &json!({"action": action, "pid": 7}))
+                .expect("registry tool")
+                .expect("valid args");
+            match req {
+                Request::Single(op) => {
+                    assert_eq!(op.c, opcode, "{action}");
+                    assert_eq!(op.n, Some(7), "{action} must carry the pid in n");
+                }
+                _ => panic!("expected a single op"),
+            }
+        }
+    }
+
+    /// A missing or unknown action must be refused, not silently dispatched as
+    /// some default: starting a process is a side effect, and guessing which one
+    /// the caller meant is worse than an error.
+    #[test]
+    fn background_tool_refuses_a_missing_or_unknown_action() {
+        assert!(build_request("background", &json!({}))
+            .expect("registry tool")
+            .is_err());
+        assert!(build_request("background", &json!({"action": "launch"}))
+            .expect("registry tool")
+            .is_err());
+        assert!(
+            build_request("background", &json!({"action": "poll"}))
+                .expect("registry tool")
+                .is_err(),
+            "poll without a pid has nothing to poll"
+        );
     }
 
     #[test]
