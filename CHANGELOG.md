@@ -30,6 +30,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   destroying work that in fact finished, those platforms report nothing
   (vikunja #1612).
 
+## [0.2.1] - 2026-12-15
+
+### Added
+
+- `execute_script` gains `try_tool(name, ...)`, which reports a failed call as
+  `{ok: False, error: ...}` instead of ending the script. Starlark has no
+  `try`/`except` and every failure inside `tool()` is fatal, so a script that
+  probes anything it is not already sure of could not be written at all. It
+  dispatches through the same policy gate as `tool()`, so it cannot reach a tool
+  the run's allowlist refuses. `tool()` is unchanged and still fail-fast
+  (vikunja #1751).
+
+### Fixed
+
 - A script whose inner tool call fails no longer discards the work it did first.
   Any failure inside `execute_script` ends the Starlark program, and the print
   log was captured only *after* the early return, so a batch that failed on its
@@ -39,14 +53,6 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   as a field on a successful result was tried first and rejected, because a
   caller that did not know about the new field would read a failed script as a
   clean one.
-
-- `execute_script` gains `try_tool(name, ...)`, which reports a failed call as
-  `{ok: False, error: ...}` instead of ending the script. Starlark has no
-  `try`/`except` and every failure inside `tool()` is fatal, so a script that
-  probes anything it is not already sure of could not be written at all. It
-  dispatches through the same policy gate as `tool()`, so it cannot reach a tool
-  the run's allowlist refuses. `tool()` is unchanged and still fail-fast
-  (vikunja #1751).
 
 - A tool call that carries no tool name is answered as the malformed call it is,
   instead of being dispatched as a tool lookup. An empty `function.name` reached
