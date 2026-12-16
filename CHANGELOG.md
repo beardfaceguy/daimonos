@@ -7,6 +7,21 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- A tool call that carries no tool name is answered as the malformed call it is,
+  instead of being dispatched as a tool lookup. An empty `function.name` reached
+  the availability check and came back as `tool '' not available in agent mode`,
+  which describes the final hop and reads as a mode-gating or allowlist fault. A
+  live agent spent an entire session investigating gating, tier maps and resolver
+  caching on the strength of that message, while the real fault — its own call
+  carried no name, with the arguments intact — was never stated. Such a call now
+  returns the `tool_name_missing` code, says to re-emit with the same arguments,
+  and lists the valid tool names, so the next turn can recover. A name that is
+  present but unknown keeps its existing answer, and the malformed call still
+  receives a result for its `tool_call_id` as the dialect requires
+  (vikunja #1750).
+
 ## [0.2.0] - 2026-12-15
 
 ### Added
