@@ -326,6 +326,17 @@ channel_id = "read_messages: allowlisted channel id"
 query = "search_messages: case-insensitive substring query"
 limit = "read_messages/search_messages: max messages to fetch (clamped by config)"
 analytics_tag = "Optional analytics tag suffix for session_stats attribution"
+[background]
+full = """Run a command that outlives the call. Actions: start (returns pid), poll (running/exit plus output tail), kill. Use this for anything long: `exec` owns its child's process group and kills it when the call returns, so `nohup`, `&` and `disown` inside `exec` do not survive."""
+terse = """Long-running jobs that outlive the call: start, poll, kill. `exec` cannot (it kills its process group on return)."""
+
+[background.parameters]
+action = "start, poll or kill"
+command = "start: the program to run"
+args = "start: arguments"
+cwd = "start: working directory, default session cwd"
+pid = "poll/kill: the pid returned by start"
+
 [snapshot]
 full = """Workspace snapshots. Actions: create (returns id), restore (rolls back), list, delete."""
 terse = """Workspace snapshots: create, restore, list, delete."""

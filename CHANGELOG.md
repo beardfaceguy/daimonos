@@ -7,7 +7,28 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- `background`, a tool for a command that must outlive the call: actions
+  `start`, `poll` and `kill`. The opcodes behind it (9, 10, 11) have always
+  implemented background jobs, but were never exported, so no MCP or agent
+  client could reach them -- leaving `exec`, whose child is killed on return, as
+  the only way to run anything. A read-only session refuses it exactly as it
+  refuses `exec`, since it spawns an arbitrary process (vikunja #1612).
+
 ### Fixed
+
+- `exec` no longer reports plain success for a background process it destroyed.
+  It owns its child's Unix process group and SIGKILLs the group once the call
+  settles, which is deliberate and unchanged, but the result said only `exit 0` --
+  so a `nohup ... &` job returned a valid-looking pid for a process that was
+  dead moments later, and a reported incident lost a `pg_dump` and spent a
+  session finding out why. A successful result now carries
+  `retired_descendants` and a warning naming `background` as the supported path.
+  Detection is Linux-only: elsewhere a signal probe cannot tell a running
+  descendant from a zombie, and rather than accuse a successful command of
+  destroying work that in fact finished, those platforms report nothing
+  (vikunja #1612).
 
 - A script whose inner tool call fails no longer discards the work it did first.
   Any failure inside `execute_script` ends the Starlark program, and the print

@@ -44,6 +44,12 @@ CATALOG_EXPECTED = {
     "search": "read",
     "workspace_info": "read",
     "exec": "opaque_refused",
+    # #1612: `background` dispatches BG/POLL/KILL, which run_policy already
+    # classifies as OpaqueEffect ("arbitrary processes"), so a read-only session
+    # refuses it exactly as it refuses exec. Classified here because this table
+    # is enforced, not sampled: a new tool that is NOT refused would otherwise
+    # slip in silently.
+    "background": "opaque_refused",
     "batch": "read",
     "get_tool_schema": "read",
     "execute_script": "opaque_refused",
@@ -95,6 +101,11 @@ CATALOG_ARGS = {
     "read_file": {"path": "file.txt"},
     "search": {"pattern": "second"},
     "workspace_info": {},
+    # #1612: a real start attempt, so the call reaches the policy gate instead of
+    # stopping at argument validation. Without args it fails with "requires
+    # 'action'" and the refusal is never exercised -- the tool would look
+    # classified while nothing had tested that it is actually refused.
+    "background": {"action": "start", "command": "true"},
     "batch": {"ops": [{"tool": "ls", "arguments": {"path": "."}}]},
     "get_tool_schema": {"tools": ["read_file"]},
     "list_tool_signatures": {},
