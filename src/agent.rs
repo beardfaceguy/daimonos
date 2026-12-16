@@ -61,6 +61,11 @@ pub(crate) type TurnCheckpointHook = std::sync::Arc<
 
 pub const UPDATE_PLAN_TOOL: &str = "update_plan";
 
+/// Answer code for a tool call that carried no usable name (vikunja #1750).
+/// Distinct from `tool_not_allowed` and from the availability miss: the call was
+/// malformed, so there is no tool to allow, refuse or look up.
+pub(crate) const CODE_TOOL_NAME_MISSING: &str = "tool_name_missing";
+
 /// The Starlark scripting tool. Dispatched specially in [`run`] because its
 /// sandbox thread shares the live session via `Arc<Mutex<Session>>`.
 pub const EXECUTE_SCRIPT_TOOL: &str = "execute_script";
@@ -1785,7 +1790,33 @@ async fn run_inner(
                     // startup, so the worker branch is unreachable under a budget;
                     // this gate covers it defensively.)
                     let budget_refusal = session.lock().await.budget_input_refusal(&name);
-                    let (mut content, is_error, mut outcome) = if policy_refused {
+                    // #1750: a call with no name is malformed, and nothing
+                    // below this point can act on it — policy has no name to
+                    // allow, the budget gate none to look up, and every
+                    // dispatcher would miss and fall through to the availability
+                    // error, which reads as a gating fault rather than the real
+                    // one. Answer it here, naming the fault and the valid names
+                    // so the next turn can re-emit. The call still gets a result:
+                    // the dialect requires one per tool_call_id.
+                    let (mut content, is_error, mut outcome) = if name.trim().is_empty() {
+                        let valid: Vec<&str> =
+                            config.tools.iter().map(|t| t.name.as_str()).collect();
+                        let content = serde_json::json!({
+                            "code": CODE_TOOL_NAME_MISSING,
+                            "message": concat!(
+                                "this tool call carried no tool name; re-emit it with ",
+                                "one of the valid names below, keeping the same arguments",
+                            ),
+                            "valid_tools": valid,
+                            "retryable": true,
+                        })
+                        .to_string();
+                        let outcome = ToolOutcome {
+                            request_tokens_est: crate::analytics::estimate_tokens(request_chars),
+                            ..ToolOutcome::default()
+                        };
+                        (content, true, Some(outcome))
+                    } else if policy_refused {
                         let content = serde_json::json!({
                             "code": crate::run_policy::CODE_TOOL_NOT_ALLOWED,
                             "message": format!(
@@ -6675,6 +6706,121 @@ mod tests {
                 results[0]
             );
         }
+    }
+
+    /// vikunja #1750: an empty tool name is a malformed call, not a tool
+    /// lookup. Dispatching it reached the availability check and answered
+    /// "tool '' not available in agent mode", which describes the final hop and
+    /// reads as a mode-gating fault. A live agent spent an entire session
+    /// investigating gating, tier maps and resolver caching on the strength of
+    /// that message while the real fault — its own call carried no name — was
+    /// never stated. The answer must name the fault and the valid names, so the
+    /// next turn can re-emit correctly.
+    #[tokio::test]
+    async fn an_empty_tool_name_is_rejected_as_malformed_not_unavailable() {
+        for bad in ["", "   ", "\t\n"] {
+            let dir = tempfile::tempdir().unwrap();
+            let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let hook_seen = Arc::clone(&seen);
+            let config = AgentConfig {
+                tools: vec![
+                    ToolSchema {
+                        name: "exec".into(),
+                        description: "Run a shell command".into(),
+                        input_schema: json!({"type":"object"}),
+                    },
+                    ToolSchema {
+                        name: "read_file".into(),
+                        description: "Read a file".into(),
+                        input_schema: json!({"type":"object"}),
+                    },
+                ],
+                after_tool_call: Some(Box::new(move |_info, content, _is_error| {
+                    hook_seen.lock().unwrap().push(content.to_string());
+                    AfterHookResult::Continue
+                })),
+                ..AgentConfig::default()
+            };
+            // The arguments are intact and correct for `exec`; only the name is
+            // absent. That is exactly what was observed on the wire.
+            let provider = MockProvider::new(vec![
+                tool_call_resp("call-1", bad, json!({"command": "true"})),
+                end_turn_resp(),
+            ]);
+
+            run(
+                &provider,
+                shared(session_in(dir.path())),
+                vec![Message::user("go")],
+                &config,
+            )
+            .await;
+
+            let results = seen.lock().unwrap().clone();
+            assert_eq!(results.len(), 1, "{bad:?}: expected exactly one result");
+            let result = &results[0];
+            assert!(
+                !result.contains("not available in agent mode"),
+                "{bad:?}: still answered with the misleading lookup error: {result}"
+            );
+            assert!(
+                result.contains(CODE_TOOL_NAME_MISSING),
+                "{bad:?}: no machine-readable code for the real fault: {result}"
+            );
+            assert!(
+                result.contains("exec") && result.contains("read_file"),
+                "{bad:?}: the model is not told which names are valid: {result}"
+            );
+            // The message is read by a model. A continuation that leaks a
+            // run of spaces is the kind of thing only an eye catches, so assert
+            // it instead.
+            assert!(
+                !result.contains("  "),
+                "{bad:?}: the answer contains a run of spaces: {result}"
+            );
+        }
+    }
+
+    /// The complement to #1750: a name that is present but unknown is a
+    /// different fault, and keeps its existing answer. Without this, a fix for
+    /// the empty case could swallow genuine typos into the same message.
+    #[tokio::test]
+    async fn an_unknown_but_named_tool_still_reports_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook_seen = Arc::clone(&seen);
+        let config = AgentConfig {
+            after_tool_call: Some(Box::new(move |_info, content, _is_error| {
+                hook_seen.lock().unwrap().push(content.to_string());
+                AfterHookResult::Continue
+            })),
+            ..AgentConfig::default()
+        };
+        let provider = MockProvider::new(vec![
+            tool_call_resp("call-1", "no_such_tool_xyz", json!({})),
+            end_turn_resp(),
+        ]);
+
+        run(
+            &provider,
+            shared(session_in(dir.path())),
+            vec![Message::user("go")],
+            &config,
+        )
+        .await;
+
+        let results = seen.lock().unwrap().clone();
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].contains("not available in agent mode"),
+            "an unknown named tool must keep its existing answer: {}",
+            results[0]
+        );
+        assert!(
+            !results[0].contains(CODE_TOOL_NAME_MISSING),
+            "an unknown named tool is not a missing-name fault: {}",
+            results[0]
+        );
     }
 
     #[tokio::test]
