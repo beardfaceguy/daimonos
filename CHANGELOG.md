@@ -7,6 +7,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- `background` gains a `list` action (opcode 28, `bg_list`), so a lost pid no
+  longer strands a running job: `poll` and `kill` both require the pid `start`
+  returned, and an agent that loses it between turns had no way back to its own
+  jobs. Reports each job's pid, command and whether it is still running, plus
+  the exit code or signal once it ends and the artifact log where one was
+  written. Listing is observation only -- it neither reaps nor kills, which
+  matters because settling a finished child SIGKILLs its process group
+  (vikunja #1752).
+
 ## [0.2.1] - 2026-12-15
 
 <!-- Corrected 2026-12-16: the two vikunja #1612 entries were originally

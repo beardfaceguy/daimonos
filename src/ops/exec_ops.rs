@@ -704,6 +704,7 @@ pub async fn bg(session: &mut Session, op: &Op) -> Response {
         &session.cfg.process,
         &format!("bg-{pid}"),
         session.cfg.tool_output.save_full_output,
+        display_command(&cmd, &args),
     ) {
         Ok(process) => process,
         Err(e) => return Response::err(5, &format!("spawn: {e}")),
@@ -719,6 +720,85 @@ pub async fn bg(session: &mut Session, op: &Op) -> Response {
         data["log"] = json!(path.to_string_lossy());
     }
     Response::ok(data)
+}
+
+/// Render a command and its arguments for identification in a listing (#1752).
+///
+/// For naming a job, not for re-execution: an argument containing spaces is not
+/// quoted, so the rendering is not round-trippable back into argv.
+fn display_command(command: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        return command.to_string();
+    }
+    format!("{command} {}", args.join(" "))
+}
+
+/// Enumerate this session's background jobs (#1752).
+///
+/// `poll` and `kill` both need the pid that `start` returned, so an agent that
+/// loses it -- a compacted context, a new session on the same workspace, a crash
+/// between turns -- had no way to recover a running job. `bg_processes` held it
+/// all along; it was simply unreachable.
+///
+/// Observation only. It reports a finished job rather than reaping it, and uses
+/// `peek_status` instead of `try_wait` precisely because settling SIGKILLs the
+/// process group: listing a job whose leader had exited would otherwise destroy
+/// descendants that were still running (#1612). Removal stays with `poll`, which
+/// is where a caller asks for a job's result.
+pub async fn bg_list(session: &mut Session) -> Response {
+    let mut pids: Vec<u32> = session.bg_processes.keys().copied().collect();
+    pids.sort_unstable();
+
+    let mut jobs = Vec::with_capacity(pids.len());
+    for pid in pids {
+        let Some(process) = session.bg_processes.get_mut(&pid) else {
+            continue;
+        };
+        let mut entry = json!({ "pid": pid, "command": process.command });
+        match process.peek_status() {
+            Ok(Some(exit)) => {
+                entry["running"] = json!(false);
+                match exit.code() {
+                    Some(code) => entry["exit"] = json!(code),
+                    // A signalled process has no exit code. Reporting it as
+                    // `exit: -1` -- what `poll` still does -- cannot be told
+                    // apart from a genuine -1, so name the signal instead.
+                    // Reached by a job that died by signal on its own
+                    // (self-signalled, OOM-killed, killed from outside the
+                    // session), not by one stopped through `kill`: that removes
+                    // the entry, so it never reaches a listing.
+                    None => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::process::ExitStatusExt;
+                            if let Some(signal) = exit.signal() {
+                                entry["signal"] = json!(signal);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                entry["running"] = json!(true);
+            }
+            // Say that the state is unknown rather than picking one. A guess
+            // here is the failure mode `.cursor/rules/fail-closed-fallbacks.mdc`
+            // forbids: "running": true would strand a finished job in the
+            // caller's model, and false would invite it to abandon a live one.
+            Err(e) => {
+                entry["running"] = serde_json::Value::Null;
+                entry["error"] = json!(format!("status unavailable: {e}"));
+            }
+        }
+        // No-spill (ADR-021, FR-11): advertise a log only when one was written,
+        // matching what `start` does.
+        if let Some(path) = &process.output_path {
+            entry["log"] = json!(path.to_string_lossy());
+        }
+        jobs.push(entry);
+    }
+
+    Response::ok(json!({ "jobs": jobs }))
 }
 
 pub async fn poll(session: &mut Session, op: &Op) -> Response {
@@ -1629,6 +1709,154 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn bg_list_names_a_job_whose_pid_the_caller_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.process.artifact_directory = Some(dir.path().join("logs").display().to_string());
+        let mut session = Session::new(dir.path().to_path_buf(), Arc::new(cfg));
+
+        let started = bg(
+            &mut session,
+            &Op {
+                c: crate::protocol::op::BG,
+                s: Some("sleep".into()),
+                a: Some(vec!["30".into()]),
+                ..Op::default()
+            },
+        )
+        .await;
+        assert!(started.ok, "{started:?}");
+        let pid = started.d.as_ref().unwrap()["pid"].as_u64().unwrap();
+
+        // No pid is supplied here: recovering it is the point.
+        let listed = bg_list(&mut session).await;
+        assert!(listed.ok, "{listed:?}");
+        let jobs = listed.d.as_ref().unwrap()["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        assert_eq!(jobs[0]["pid"].as_u64(), Some(pid));
+        assert_eq!(jobs[0]["running"], serde_json::json!(true));
+        assert_eq!(
+            jobs[0]["command"].as_str(),
+            Some("sleep 30"),
+            "the listing must name the job, not just number it"
+        );
+
+        // The listing is an observation: the job is still there to kill.
+        assert!(session.bg_processes.contains_key(&(pid as u32)));
+        session.shutdown_processes().await;
+    }
+
+    #[tokio::test]
+    async fn bg_list_advertises_no_log_under_no_spill(/* #1752, ADR-021/FR-11 */) {
+        // The listing must not point at an artifact that was never written.
+        // It reads the same `output_path` that `start` advertises, so this
+        // holds structurally -- but the review asserted it, so it is tested.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.process.artifact_directory = Some(dir.path().join("logs").display().to_string());
+        cfg.tool_output.save_full_output = false;
+        let mut session = Session::new(dir.path().to_path_buf(), Arc::new(cfg));
+
+        assert!(
+            bg(
+                &mut session,
+                &Op {
+                    c: crate::protocol::op::BG,
+                    s: Some("sleep".into()),
+                    a: Some(vec!["30".into()]),
+                    ..Op::default()
+                },
+            )
+            .await
+            .ok
+        );
+
+        let listed = bg_list(&mut session).await;
+        let jobs = listed.d.as_ref().unwrap()["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        assert!(
+            jobs[0].get("log").is_none(),
+            "no artifact is written under no-spill, so none may be advertised: {jobs:?}"
+        );
+        session.shutdown_processes().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn listing_a_finished_job_does_not_kill_its_descendants() {
+        // The regression this guards: `try_wait` settles a finished child, and
+        // settling SIGKILLs the process group (#1612). Had `bg_list` used it,
+        // merely enumerating a job whose leader had exited would have destroyed
+        // descendants still running -- a read turning destructive.
+        //
+        // Liveness is proved by the descendant DOING something after the
+        // listing, not by `kill(pid, 0)`: a SIGKILLed process is a zombie until
+        // init reaps it, and a zombie answers that probe, so a signal check
+        // cannot tell "alive" from "just killed". An earlier version of this
+        // test used one and passed under mutation.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.process.artifact_directory = Some(dir.path().join("logs").display().to_string());
+        cfg.process.termination_grace_ms = 20;
+        let mut session = Session::new(dir.path().to_path_buf(), Arc::new(cfg));
+
+        // The leader exits at once, leaving a descendant that will write
+        // `alive` a second later if nothing kills it first.
+        let started = dir.path().join("started");
+        let alive = dir.path().join("alive");
+        let command = format!(
+            "sh -c '(sleep 1; touch \"{}\") & touch \"{}\"'",
+            alive.display(),
+            started.display()
+        );
+        assert!(
+            bg(
+                &mut session,
+                &Op {
+                    c: crate::protocol::op::BG,
+                    s: Some(command),
+                    ..Op::default()
+                },
+            )
+            .await
+            .ok
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !started.exists() {
+            assert!(std::time::Instant::now() < deadline, "job never started");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // Let the leader exit, so the listing sees a finished job.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let listed = bg_list(&mut session).await;
+        assert!(listed.ok, "{listed:?}");
+
+        // Without this the test proves nothing: if the leader were still
+        // running, `try_wait` would return None and never settle, so the
+        // mutation this test exists to catch would pass.
+        let jobs = listed.d.as_ref().unwrap()["jobs"].as_array().unwrap();
+        assert_eq!(
+            jobs[0]["running"],
+            serde_json::json!(false),
+            "the leader had not exited, so the settle path was never reached: {jobs:?}"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !alive.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the descendant never ran after the listing: bg_list retired the \
+                 process group, so enumerating a job destroyed it"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        session.shutdown_processes().await;
+    }
+
     #[tokio::test]
     async fn session_shutdown_retires_background_descendants() {
         let dir = tempfile::tempdir().unwrap();

@@ -1,6 +1,7 @@
 """Tests for exec MCP tool."""
 
 import json
+import time
 
 
 def test_exec_captures_stdout(daimonos):
@@ -351,3 +352,106 @@ def test_background_kill_stops_a_running_job(daimonos):
     gone = daimonos.call_tool("background", {"action": "poll", "pid": pid})
     assert gone.get("isError") is True, gone
     assert "no process with pid" in gone["content"][0]["text"], gone
+
+
+def test_background_list_recovers_a_pid_the_caller_lost(daimonos):
+    """#1752: poll and kill both need the pid start returned. An agent that
+    lost it -- compacted context, new session, crash between turns -- had no
+    way back to a running job. list is that way back."""
+    started = daimonos.call_tool(
+        "background", {"action": "start", "command": "sleep", "args": ["60"]}
+    )
+    pid = json.loads(started["content"][0]["text"])["pid"]
+
+    # Everything below uses only the listing, never the pid above.
+    listed = daimonos.call_tool("background", {"action": "list"})
+    payload = json.loads(listed["content"][0]["text"])
+    jobs = payload["jobs"]
+    assert len(jobs) == 1, payload
+    assert jobs[0]["running"] is True, payload
+    assert jobs[0]["command"] == "sleep 60", payload
+
+    recovered = jobs[0]["pid"]
+    assert recovered == pid, payload
+
+    killed = daimonos.call_tool("background", {"action": "kill", "pid": recovered})
+    assert json.loads(killed["content"][0]["text"])["ok"] is True, killed
+
+    after = json.loads(
+        daimonos.call_tool("background", {"action": "list"})["content"][0]["text"]
+    )
+    assert after["jobs"] == [], after
+
+
+def test_background_list_is_empty_with_no_jobs(daimonos):
+    listed = daimonos.call_tool("background", {"action": "list"})
+    assert json.loads(listed["content"][0]["text"])["jobs"] == []
+
+
+def test_background_list_takes_no_pid(daimonos):
+    """A pid must not be required: needing one would defeat the purpose."""
+    listed = daimonos.call_tool("background", {"action": "list"})
+    assert listed.get("isError") is not True, listed
+    assert "jobs" in json.loads(listed["content"][0]["text"])
+
+
+def test_background_list_shows_a_finished_job_that_was_never_polled(daimonos):
+    """#1752 (reviewer S3): discovering that a job finished should not require
+    already knowing its pid. The entry stays until poll collects it."""
+    daimonos.call_tool("background", {"action": "start", "command": "true"})
+
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        jobs = json.loads(
+            daimonos.call_tool("background", {"action": "list"})["content"][0]["text"]
+        )["jobs"]
+        assert len(jobs) == 1, jobs
+        if jobs[0]["running"] is False:
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("the finished job never showed as not running")
+
+    # Exited normally, so a code is reported and no signal is.
+    assert jobs[0]["exit"] == 0, jobs
+    assert "signal" not in jobs[0], jobs
+
+    # Listing is observation only: poll, not list, collects and removes it.
+    polled = json.loads(
+        daimonos.call_tool("background", {"action": "poll", "pid": jobs[0]["pid"]})[
+            "content"
+        ][0]["text"]
+    )
+    assert polled.get("exit") == 0 or polled.get("code") == 0, polled
+    after = json.loads(
+        daimonos.call_tool("background", {"action": "list"})["content"][0]["text"]
+    )
+    assert after["jobs"] == [], after
+
+
+def test_background_list_names_the_signal_for_a_signalled_job(daimonos):
+    """#1752 (reviewer S1): a signalled process has no exit code, so flattening
+    it to exit: -1 cannot be told apart from a genuine -1.
+
+    Note the job signals itself: `kill` removes the entry, so a job stopped
+    through the tool never appears in a listing at all. This branch is reached
+    by a job that dies by signal on its own -- self-signalled, OOM-killed, or
+    killed by something outside the session."""
+    daimonos.call_tool(
+        "background", {"action": "start", "command": "sh -c 'kill -TERM $$'"}
+    )
+
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        jobs = json.loads(
+            daimonos.call_tool("background", {"action": "list"})["content"][0]["text"]
+        )["jobs"]
+        assert len(jobs) == 1, jobs
+        if jobs[0]["running"] is False:
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("the signalled job never showed as not running")
+
+    assert jobs[0].get("signal") == 15, jobs
+    assert "exit" not in jobs[0], jobs

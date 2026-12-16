@@ -272,6 +272,11 @@ pub mod op {
     pub const BG: u8 = 9;
     pub const POLL: u8 = 10;
     pub const KILL: u8 = 11;
+    /// Enumerate this session's background jobs (#1752). Appended at the next
+    /// free number rather than beside BG/POLL/KILL, which 9-11 fill. 0-27 are
+    /// taken -- including `APPEND` at 27 and the reserved, undispatched `GIT`
+    /// at 15, which must not be built on -- so this is 28.
+    pub const BG_LIST: u8 = 28;
     pub const SNAP: u8 = 12;
     pub const RESTORE: u8 = 13;
     pub const SNAP_LIST: u8 = 25;
