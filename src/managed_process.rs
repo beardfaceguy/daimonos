@@ -42,6 +42,57 @@ pub struct ManagedOutput {
     pub stdout_bytes: u64,
     pub stderr_truncated: bool,
     pub timed_out: bool,
+    /// A descendant was still running when this call settled, and the owned
+    /// process group was SIGKILLed with it (#1612). Callers report this; without
+    /// it a backgrounded job's destruction is invisible in a successful result.
+    pub retired_descendants: bool,
+}
+
+/// Is any process in `group` executing code, ignoring zombies?
+///
+/// A zombie has exited and runs nothing, but remains in its group and answers a
+/// signal probe, so counting one as a survivor would report finished work as
+/// destroyed work (#1612). `/proc/<pid>/stat` holds the state letter after the
+/// last `") "`, which is the only safe split: a process name may itself contain
+/// spaces and parentheses.
+#[cfg(target_os = "linux")]
+fn linux_group_has_running_member(group: i32) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_str().and_then(|s| s.parse::<i32>().ok()).is_none() {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if let Some((pgrp, state)) = stat_group_and_state(&stat) {
+            if pgrp == group && state != 'Z' {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The process group and state letter from a `/proc/<pid>/stat` line.
+///
+/// Split on the LAST `") "`, never on whitespace or the first parenthesis: the
+/// second field is the executable name, it is wrapped in parentheses, and it may
+/// itself contain spaces and parentheses. A process named `foo) bar` would move
+/// every later field by one and silently yield another process's group, which is
+/// a wrong answer rather than no answer.
+#[cfg(target_os = "linux")]
+fn stat_group_and_state(stat: &str) -> Option<(i32, char)> {
+    let (_, rest) = stat.rsplit_once(") ")?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    // After the state come ppid then pgrp.
+    let _ppid = fields.next()?;
+    let pgrp = fields.next()?.parse().ok()?;
+    Some((pgrp, state))
 }
 
 /// Process groups of every live `ManagedChild`. Shutdown paths that cannot
@@ -99,6 +150,10 @@ pub struct ManagedChild {
     child: Child,
     #[cfg(unix)]
     process_group: Option<i32>,
+    /// A descendant was still running when the group was retired (#1612).
+    /// Recorded at settlement because the SIGKILL that follows erases the
+    /// evidence: afterwards there is nothing left to observe.
+    retired_descendants: bool,
 }
 
 impl ManagedChild {
@@ -118,6 +173,7 @@ impl ManagedChild {
             child,
             #[cfg(unix)]
             process_group,
+            retired_descendants: false,
         })
     }
 
@@ -136,14 +192,14 @@ impl ManagedChild {
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         let status = self.child.try_wait()?;
         if status.is_some() {
-            self.finish_group();
+            self.settle_group();
         }
         Ok(status)
     }
 
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         let status = self.child.wait().await?;
-        self.finish_group();
+        self.settle_group();
         Ok(status)
     }
 
@@ -159,15 +215,55 @@ impl ManagedChild {
                 // The leader may exit before descendants. Remove anything still
                 // in the owned group before releasing its identity.
                 let _ = self.signal_group(kill_signal());
-                self.finish_group();
+                self.settle_group();
                 Ok(status)
             }
             Err(_) => {
                 self.signal_group(kill_signal())?;
                 let status = self.child.wait().await?;
-                self.finish_group();
+                self.settle_group();
                 Ok(status)
             }
+        }
+    }
+
+    /// Whether this call left a running descendant that settlement destroyed
+    /// (#1612). Callers surface it; the policy of owning the group is unchanged.
+    pub fn retired_descendants(&self) -> bool {
+        self.retired_descendants
+    }
+
+    /// Does the owned group still hold a process that is *executing*?
+    ///
+    /// Two steps on purpose. `kill(-group, 0)` delivers nothing and only
+    /// error-checks, so it is one cheap syscall and answers "empty" for the
+    /// overwhelming majority of calls, which leave no descendant at all. But a
+    /// zombie still answers it while no longer running any code, so a bare
+    /// signal probe would report a background job that *completed* as one this
+    /// call destroyed -- precisely the false confidence #1612 is about. Only
+    /// when something answers do we pay for /proc to tell the two apart.
+    #[cfg(unix)]
+    fn group_has_running_member(&self, group: i32) -> bool {
+        // SAFETY: signal 0 performs error checking only and delivers no signal;
+        // the negative pid addresses the group created at spawn.
+        if unsafe { libc::kill(-group, 0) } != 0 {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_group_has_running_member(group)
+        }
+        // Elsewhere, decline to answer rather than guess. A signal probe cannot
+        // tell a runner from a zombie, so returning `true` here would attach "a
+        // background process was killed" to any ordinary `cmd & wait` that left
+        // a transient zombie in the group -- a confident claim derived from an
+        // undeterminable check, which is the failure mode
+        // `.cursor/rules/fail-closed-fallbacks.mdc` exists to forbid, merely
+        // inverted. Reporting nothing is the behaviour these platforms already
+        // had; accusing a successful call would be new and wrong.
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
         }
     }
 
@@ -192,6 +288,30 @@ impl ManagedChild {
     #[cfg(not(unix))]
     fn signal_group(&mut self, _signal: i32) -> io::Result<()> {
         self.child.start_kill()
+    }
+
+    /// Retire the group on a settle path, first recording what it destroyed.
+    ///
+    /// Separate from [`Self::finish_group`] on purpose. `Drop` also retires the
+    /// group, but nothing can read a flag off a struct being destroyed, and the
+    /// probe is blocking filesystem IO: running it there would spend a /proc
+    /// walk per child on exactly the latency-sensitive paths -- cancellation,
+    /// client disconnect, and the #1544 shutdown sweep -- to compute a value no
+    /// caller can observe. Only the settle paths, whose status reaches a
+    /// `ManagedOutput`, probe (#1612).
+    fn settle_group(&mut self) {
+        #[cfg(unix)]
+        {
+            // Probe before the kill: every settle path reaps the leader first,
+            // so a running group member here is a descendant that the SIGKILL
+            // in `finish_group` is about to destroy.
+            if let Some(group) = self.process_group {
+                if self.group_has_running_member(group) {
+                    self.retired_descendants = true;
+                }
+            }
+        }
+        self.finish_group();
     }
 
     fn finish_group(&mut self) {
@@ -665,6 +785,7 @@ async fn capture_inner(
                 .map(|h| format!("{:x}", sha2::Digest::finalize(h))),
             stderr_truncated: stderr.truncated(),
             timed_out,
+            retired_descendants: child.retired_descendants(),
         },
         budget_fired,
     ))
@@ -972,6 +1093,88 @@ mod tests {
         let error = create_artifact(&cfg, "bg").unwrap_err();
         assert!(error.to_string().contains("must not be a symlink"));
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    /// The /proc parse is the fragile half of the #1612 probe, and a zombie
+    /// cannot be created deterministically, so it is pinned directly. Fields
+    /// after the executable name shift if the name is split wrongly, which
+    /// yields another process's group -- a wrong answer, not a missing one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stat_parse_reads_group_and_state_past_an_awkward_name() {
+        // pid (name) state ppid pgrp ...
+        assert_eq!(
+            stat_group_and_state("42 (bash) S 1 7 7 0 -1 4194304"),
+            Some((7, 'S'))
+        );
+        // A zombie is the case the probe exists to exclude.
+        assert_eq!(
+            stat_group_and_state("43 (sleep) Z 1 7 7 0 -1 0"),
+            Some((7, 'Z'))
+        );
+        // A name containing a space, a parenthesis, and the `") "` separator
+        // itself. Splitting on the first `(` or on whitespace mis-reads these.
+        assert_eq!(
+            stat_group_and_state("44 (odd ) name) R 1 99 99 0 -1 0"),
+            Some((99, 'R')),
+            "the last `) ` is the only safe split point"
+        );
+        assert_eq!(stat_group_and_state("garbage with no parens"), None);
+    }
+
+    /// #1612: a successful call that leaves a live descendant must say so.
+    /// `exec` reports the leader's exit status, and the group SIGKILL that
+    /// follows settlement is invisible in it, so an agent that backgrounds a job
+    /// is told the work succeeded while it is being destroyed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_settled_call_reports_the_descendants_it_retired() {
+        let mut command = Command::new("sh");
+        // Background a long sleep and exit immediately: the leader settles while
+        // the descendant is still running, which is the reported shape exactly.
+        command.args(["-c", "sleep 30 &"]);
+        command.stdin(Stdio::null());
+        let mut child = ManagedChild::spawn(&mut command).unwrap();
+        let status = child.wait().await.unwrap();
+        assert!(status.success(), "the leader itself succeeded");
+        assert!(
+            child.retired_descendants(),
+            "a live descendant was SIGKILLed at settlement and not reported"
+        );
+    }
+
+    /// The other half: a call that leaves nothing behind must stay silent, or
+    /// the warning becomes noise on every exec and gets ignored.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_call_that_leaves_nothing_reports_no_retirement() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 0"]);
+        command.stdin(Stdio::null());
+        let mut child = ManagedChild::spawn(&mut command).unwrap();
+        child.wait().await.unwrap();
+        assert!(
+            !child.retired_descendants(),
+            "nothing was running, so nothing was retired"
+        );
+    }
+
+    /// A background job that *finished* before settlement must not be reported
+    /// as destroyed. A zombie still answers `kill(-group, 0)` while no longer
+    /// executing code, so a bare signal probe would claim this call killed work
+    /// that in fact completed -- the same false confidence #1612 is about.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_finished_background_job_is_not_reported_as_retired() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "true & wait"]);
+        command.stdin(Stdio::null());
+        let mut child = ManagedChild::spawn(&mut command).unwrap();
+        child.wait().await.unwrap();
+        assert!(
+            !child.retired_descendants(),
+            "the background job ran to completion; nothing was destroyed"
+        );
     }
 
     #[cfg(unix)]

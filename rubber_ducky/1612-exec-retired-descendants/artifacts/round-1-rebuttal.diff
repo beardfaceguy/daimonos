@@ -1,0 +1,102 @@
+diff --git a/src/managed_process.rs b/src/managed_process.rs
+@@ impl ManagedChild -- B1: probe only where it can be read
+     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+         let status = self.child.wait().await?;
+-        self.finish_group();
++        self.settle_group();
+         Ok(status)
+     }
+
+     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+         let status = self.child.try_wait()?;
+         if status.is_some() {
+-            self.finish_group();
++            self.settle_group();
+         }
+         Ok(status)
+     }
+
+@@ terminate(): both settle branches
+                 let _ = self.signal_group(kill_signal());
+-                self.finish_group();
++                self.settle_group();
+                 Ok(status)
+             }
+             Err(_) => {
+                 self.signal_group(kill_signal())?;
+                 let status = self.child.wait().await?;
+-                self.finish_group();
++                self.settle_group();
+                 Ok(status)
+             }
+
+@@ new method, above finish_group
++    /// Retire the group on a settle path, first recording what it destroyed.
++    ///
++    /// Separate from [`Self::finish_group`] on purpose. `Drop` also retires the
++    /// group, but nothing can read a flag off a struct being destroyed, and the
++    /// probe is blocking filesystem IO: running it there would spend a /proc
++    /// walk per child on exactly the latency-sensitive paths -- cancellation,
++    /// client disconnect, and the #1544 shutdown sweep -- to compute a value no
++    /// caller can observe. Only the settle paths, whose status reaches a
++    /// `ManagedOutput`, probe (#1612).
++    fn settle_group(&mut self) {
++        #[cfg(unix)]
++        {
++            // Probe before the kill: every settle path reaps the leader first,
++            // so a running group member here is a descendant that the SIGKILL
++            // in `finish_group` is about to destroy.
++            if let Some(group) = self.process_group {
++                if self.group_has_running_member(group) {
++                    self.retired_descendants = true;
++                }
++            }
++        }
++        self.finish_group();
++    }
++
+     fn finish_group(&mut self) {
+         #[cfg(unix)]
+         {
+             if let Some(group) = self.process_group {
+-                // Probe before the kill: every settle path reaps the leader
+-                // first, so a running group member here is a descendant that
+-                // this SIGKILL is about to destroy (#1612).
+-                if self.group_has_running_member(group) {
+-                    self.retired_descendants = true;
+-                }
+                 let _ = self.signal_group(kill_signal());
+                 live_groups().retain(|live| *live != group);
+                 self.process_group = None;
+             }
+         }
+     }
+
+@@ group_has_running_member -- B2: decline rather than guess
+-        // Without /proc a zombie cannot be told from a runner. Reporting the
+-        // retirement is the lesser error: the alternative is the silence this
+-        // fixes.
+-        #[cfg(not(target_os = "linux"))]
+-        {
+-            true
+-        }
++        // Elsewhere, decline to answer rather than guess. A signal probe cannot
++        // tell a runner from a zombie, so returning `true` here would attach "a
++        // background process was killed" to any ordinary `cmd & wait` that left
++        // a transient zombie in the group -- a confident claim derived from an
++        // undeterminable check, which is the failure mode
++        // `.cursor/rules/fail-closed-fallbacks.mdc` exists to forbid, merely
++        // inverted. Reporting nothing is the behaviour these platforms already
++        // had; accusing a successful call would be new and wrong.
++        #[cfg(not(target_os = "linux"))]
++        {
++            false
++        }
+
+Unchanged from round 1: the exec response helper called from both success
+paths, the `background` ToolDef and its descriptions, the parameter-count
+bump, and all seven tests.
+
+Re-verified after these edits: cargo fmt clean, clippy -D warnings clean, and
+the three settle tests plus the stat parser test pass. Full cargo test and
+pytest re-running, since the earlier pytest run was against the pre-fix tree.

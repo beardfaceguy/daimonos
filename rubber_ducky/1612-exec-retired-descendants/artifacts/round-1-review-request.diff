@@ -1,0 +1,277 @@
+diff --git a/src/managed_process.rs b/src/managed_process.rs
+@@ struct ManagedChild
+ pub struct ManagedChild {
+     child: Child,
+     #[cfg(unix)]
+     process_group: Option<i32>,
++    /// A descendant was still running when the group was retired (#1612).
++    /// Recorded at settlement because the SIGKILL that follows erases the
++    /// evidence: afterwards there is nothing left to observe.
++    retired_descendants: bool,
+ }
+
+@@ impl ManagedChild
++    pub fn retired_descendants(&self) -> bool {
++        self.retired_descendants
++    }
++
++    /// Does the owned group still hold a process that is *executing*?
++    ///
++    /// Two steps on purpose. `kill(-group, 0)` delivers nothing and only
++    /// error-checks, so it is one cheap syscall and answers "empty" for the
++    /// overwhelming majority of calls, which leave no descendant at all. But a
++    /// zombie still answers it while no longer running any code, so a bare
++    /// signal probe would report a background job that *completed* as one this
++    /// call destroyed -- precisely the false confidence #1612 is about. Only
++    /// when something answers do we pay for /proc to tell the two apart.
++    #[cfg(unix)]
++    fn group_has_running_member(&self, group: i32) -> bool {
++        // SAFETY: signal 0 performs error checking only and delivers no signal;
++        // the negative pid addresses the group created at spawn.
++        if unsafe { libc::kill(-group, 0) } != 0 {
++            return false;
++        }
++        #[cfg(target_os = "linux")]
++        {
++            linux_group_has_running_member(group)
++        }
++        #[cfg(not(target_os = "linux"))]
++        {
++            true
++        }
++    }
+
+@@ fn finish_group
+             if let Some(group) = self.process_group {
++                // Probe before the kill: every settle path reaps the leader
++                // first, so a running group member here is a descendant that
++                // this SIGKILL is about to destroy (#1612).
++                if self.group_has_running_member(group) {
++                    self.retired_descendants = true;
++                }
+                 let _ = self.signal_group(kill_signal());
+                 live_groups().retain(|live| *live != group);
+                 self.process_group = None;
+             }
+
+@@ new free function
++/// Is any process in `group` executing code, ignoring zombies?
++#[cfg(target_os = "linux")]
++fn linux_group_has_running_member(group: i32) -> bool {
++    let Ok(entries) = std::fs::read_dir("/proc") else {
++        return true;
++    };
++    for entry in entries.flatten() {
++        let name = entry.file_name();
++        if name.to_str().and_then(|s| s.parse::<i32>().ok()).is_none() {
++            continue;
++        }
++        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
++            continue;
++        };
++        if let Some((pgrp, state)) = stat_group_and_state(&stat) {
++            if pgrp == group && state != 'Z' {
++                return true;
++            }
++        }
++    }
++    false
++}
++
++/// Split on the LAST `') '`, never on whitespace or the first parenthesis: the
++/// second field is the executable name, wrapped in parentheses, and it may
++/// itself contain spaces and parentheses.
++#[cfg(target_os = "linux")]
++fn stat_group_and_state(stat: &str) -> Option<(i32, char)> {
++    let (_, rest) = stat.rsplit_once(") ")?;
++    let mut fields = rest.split_whitespace();
++    let state = fields.next()?.chars().next()?;
++    let _ppid = fields.next()?;
++    let pgrp = fields.next()?.parse().ok()?;
++    Some((pgrp, state))
++}
+
+@@ struct ManagedOutput
+     pub timed_out: bool,
++    /// A descendant was still running when this call settled, and the owned
++    /// process group was SIGKILLed with it (#1612).
++    pub retired_descendants: bool,
+ }
+@@ ManagedOutput construction
+             timed_out,
++            retired_descendants: child.retired_descendants(),
+         },
+
+diff --git a/src/ops/exec_ops.rs b/src/ops/exec_ops.rs
+@@ filtered success return
+             }
++            note_retired_descendants(&mut resp, output.retired_descendants);
+             return Response::ok(resp)
+@@ unfiltered success return
+     }
++    note_retired_descendants(&mut resp, output.retired_descendants);
+     Response::ok(resp)
+ }
++
++/// Report a background job this call destroyed (#1612).
++///
++/// One helper, called from both success paths. The filtered and unfiltered
++/// branches return separately, and a note added to only one of them would be
++/// absent exactly when output filtering is on, which is the default.
++fn note_retired_descendants(resp: &mut serde_json::Value, retired: bool) {
++    if !retired {
++        return;
++    }
++    resp["retired_descendants"] = json!(true);
++    resp["warn"] = json!(concat!(
++        "this command left a running background process, which was killed when ",
++        "the call returned: exec owns its child's process group for the duration ",
++        "of the call only. Detaching with `nohup`, `&` or `disown` does not ",
++        "survive it. Use the `background` tool to start a job that outlives the ",
++        "call, then poll it",
++    ));
++}
+
+diff --git a/src/tools.rs b/src/tools.rs
+@@ new ToolDef before snapshot
++        ToolDef {
++            name: "background",
++            tier: ToolTier::Terse,
++            schema: json!({
++                "type": "object",
++                "properties": {
++                    "action": {"type": "string", "enum": ["start", "poll", "kill"]},
++                    "command": {"type": "string"},
++                    "args": {"type": "array", "items": {"type": "string"}},
++                    "cwd": {"type": "string"},
++                    "pid": {"type": "integer"}
++                },
++                "required": ["action"]
++            }),
++            to_request: Some(|args| {
++                let action = get_str(args, "action")
++                    .ok_or_else(|| "background requires 'action'".to_string())?;
++                match action.as_str() {
++                    "start" => {
++                        let command = get_str(args, "command").ok_or_else(|| {
++                            "background start requires 'command'".to_string()
++                        })?;
++                        Ok(Request::Single(Op {
++                            c: protocol::op::BG,
++                            s: Some(command),
++                            a: get_str_array(args, "args"),
++                            q: get_str(args, "cwd"),
++                            ..Default::default()
++                        }))
++                    }
++                    "poll" | "kill" => {
++                        let pid = args.get("pid").and_then(|v| v.as_i64()).ok_or_else(|| {
++                            format!("background {action} requires 'pid'")
++                        })?;
++                        let opcode = if action == "poll" {
++                            protocol::op::POLL
++                        } else {
++                            protocol::op::KILL
++                        };
++                        Ok(Request::Single(Op { c: opcode, n: Some(pid), ..Default::default() }))
++                    }
++                    _ => Err(format!("unknown background action: {action}")),
++                }
++            }),
++            context_check: None,
++        },
+
+diff --git a/src/tool_descriptions.rs b/src/tool_descriptions.rs
+-pub(crate) const DEFAULT_PARAMETER_DESCRIPTION_COUNT: usize = 157;
++pub(crate) const DEFAULT_PARAMETER_DESCRIPTION_COUNT: usize = 162;
+
+diff --git a/prompts/tool_descriptions.toml b/prompts/tool_descriptions.toml
++[background]
++full = """Run a command that outlives the call. Actions: start (returns pid), poll (running/exit plus output tail), kill. Use this for anything long: `exec` owns its child's process group and kills it when the call returns, so `nohup`, `&` and `disown` inside `exec` do not survive."""
++terse = """Long-running jobs that outlive the call: start, poll, kill. `exec` cannot (it kills its process group on return)."""
++
++[background.parameters]
++action = "start, poll or kill"
++command = "start: the program to run"
++args = "start: arguments"
++cwd = "start: working directory, default session cwd"
++pid = "poll/kill: the pid returned by start"
+
+diff --git a/tests/test_exec.py b/tests/test_exec.py
++def test_exec_reports_a_background_process_it_killed(daimonos):
++    result = daimonos.call_tool("exec", {
++        "command": "bash",
++        "args": ["-c", "nohup sleep 30 >/dev/null 2>&1 </dev/null & echo pid=$!"],
++    })
++    content = json.loads(result["content"][0]["text"])
++    assert content["exit"] == 0
++    assert content["retired_descendants"] is True, content
++    assert "background" in content["warn"], content["warn"]
++
++def test_exec_stays_quiet_when_it_kills_nothing(daimonos):
++    result = daimonos.call_tool("exec", {"command": "echo", "args": ["plain"]})
++    content = json.loads(result["content"][0]["text"])
++    assert "retired_descendants" not in content, content
++
++def test_background_job_outlives_the_call_that_started_it(daimonos):
++    started = daimonos.call_tool("background", {"action": "start", "command": "bash",
++        "args": ["-c", "sleep 2; echo survived > marker.txt"]})
++    pid = json.loads(started["content"][0]["text"])["pid"]
++    waited = daimonos.call_tool("exec", {"command": "bash",
++        "args": ["-c", "sleep 4; cat marker.txt 2>/dev/null || echo NO_MARKER"]})
++    assert json.loads(waited["content"][0]["text"])["out"] == "survived"
++    polled = daimonos.call_tool("background", {"action": "poll", "pid": pid})
++    assert json.loads(polled["content"][0]["text"])["running"] is False
++
++def test_background_kill_stops_a_running_job(daimonos):
++    started = daimonos.call_tool("background", {"action": "start", "command": "sleep", "args": ["60"]})
++    pid = json.loads(started["content"][0]["text"])["pid"]
++    killed = daimonos.call_tool("background", {"action": "kill", "pid": pid})
++    assert json.loads(killed["content"][0]["text"])["ok"] is True
++    gone = daimonos.call_tool("background", {"action": "poll", "pid": pid})
++    assert gone.get("isError") is True, gone
++    assert "no process with pid" in gone["content"][0]["text"], gone
+
+@@ src/managed_process.rs tests
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn stat_parse_reads_group_and_state_past_an_awkward_name() {
++        assert_eq!(stat_group_and_state("42 (bash) S 1 7 7 0 -1 4194304"), Some((7, 'S')));
++        assert_eq!(stat_group_and_state("43 (sleep) Z 1 7 7 0 -1 0"), Some((7, 'Z')));
++        assert_eq!(stat_group_and_state("44 (odd ) name) R 1 99 99 0 -1 0"), Some((99, 'R')));
++        assert_eq!(stat_group_and_state("garbage with no parens"), None);
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn a_settled_call_reports_the_descendants_it_retired() {
++        let mut command = Command::new("sh");
++        command.args(["-c", "sleep 30 &"]);
++        command.stdin(Stdio::null());
++        let mut child = ManagedChild::spawn(&mut command).unwrap();
++        let status = child.wait().await.unwrap();
++        assert!(status.success());
++        assert!(child.retired_descendants());
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn a_call_that_leaves_nothing_reports_no_retirement() {
++        let mut command = Command::new("sh");
++        command.args(["-c", "exit 0"]);
++        command.stdin(Stdio::null());
++        let mut child = ManagedChild::spawn(&mut command).unwrap();
++        child.wait().await.unwrap();
++        assert!(!child.retired_descendants());
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn a_finished_background_job_is_not_reported_as_retired() {
++        let mut command = Command::new("sh");
++        command.args(["-c", "true & wait"]);
++        command.stdin(Stdio::null());
++        let mut child = ManagedChild::spawn(&mut command).unwrap();
++        child.wait().await.unwrap();
++        assert!(!child.retired_descendants());
++    }
