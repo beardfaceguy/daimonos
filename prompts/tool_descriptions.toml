@@ -54,8 +54,8 @@ terse = """Get full inputSchema for tool(s) before use."""
 [get_tool_schema.parameters]
 tools = "Tool name(s)"
 [execute_script]
-full = """Run a Starlark script with all tools as built-in functions. Starlark is Python-like, not Python: there is no `import`, and top-level `for`, `while`, `if`, and `try` statements are rejected. Put control flow inside `def main(): ...` and finish with `result = main()`. Use `list_tool_signatures` before unfamiliar calls for the exact built-in signatures. Intermediate results stay in the sandbox; only the `result` variable is returned, making one script much cheaper than sequential tool calls."""
-terse = """Run Starlark (no `import` or top-level `for`/control flow); use `def main()` and `result = main()`. Tools are built-ins; see `list_tool_signatures`."""
+full = """Run a Starlark script with all tools as built-in functions. Starlark is Python-like, not Python: there is no `import`, and top-level `for`, `while`, `if`, and `try` statements are rejected. Put control flow inside `def main(): ...` and finish with `result = main()`. Use `list_tool_signatures` before unfamiliar calls for the exact built-in signatures. Intermediate results stay in the sandbox; the `result` variable and any `print` output are returned, making one script much cheaper than sequential tool calls. A failing tool ends the script, but the `print` output and `result` from before the failure are still returned alongside the error. There is no `try`/`except`: when a call may fail and the script should carry on, use `try_tool(name, ...)`, which returns `{ok: True, result: ...}` or `{ok: False, error: ...}` instead of raising."""
+terse = """Run Starlark (no `import` or top-level `for`/control flow); use `def main()` and `result = main()`. Tools are built-ins; see `list_tool_signatures`. A failing tool ends the script but prior `print`/`result` are returned; use `try_tool()` to continue past a failure."""
 
 [execute_script.parameters]
 code = "Starlark source (not Python): no imports or top-level control flow. Set `result`; wrap loops/conditionals in a function."

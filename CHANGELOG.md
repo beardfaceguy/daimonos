@@ -9,6 +9,24 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- A script whose inner tool call fails no longer discards the work it did first.
+  Any failure inside `execute_script` ends the Starlark program, and the print
+  log was captured only *after* the early return, so a batch that failed on its
+  third of five probes answered with nothing at all — pushing agents back to one
+  tool call per script, which is what batching exists to avoid. The failure now
+  carries whatever `print` emitted before it. It is still a failure: carrying it
+  as a field on a successful result was tried first and rejected, because a
+  caller that did not know about the new field would read a failed script as a
+  clean one.
+
+- `execute_script` gains `try_tool(name, ...)`, which reports a failed call as
+  `{ok: False, error: ...}` instead of ending the script. Starlark has no
+  `try`/`except` and every failure inside `tool()` is fatal, so a script that
+  probes anything it is not already sure of could not be written at all. It
+  dispatches through the same policy gate as `tool()`, so it cannot reach a tool
+  the run's allowlist refuses. `tool()` is unchanged and still fail-fast
+  (vikunja #1751).
+
 - A tool call that carries no tool name is answered as the malformed call it is,
   instead of being dispatched as a tool lookup. An empty `function.name` reached
   the availability check and came back as `tool '' not available in agent mode`,

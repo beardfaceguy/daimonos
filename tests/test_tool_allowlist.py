@@ -414,15 +414,17 @@ def test_final_output_tool_on_allowlist_starts_cleanly(daimonos_binary, tmp_path
 
 def _sig_tool_names(text):
     """Extract the set of daimonos tool names a `list_tool_signatures` /
-    server-instructions signature dump advertises. `print`/`tool` are language
-    builtins (not daimonos tools) and are not counted."""
+    server-instructions signature dump advertises. `print`/`tool`/`try_tool` are
+    language builtins (not daimonos tools) and are not counted —
+    `test_try_tool_cannot_reach_an_unlisted_tool` pins that `try_tool` is gated
+    by the same policy as `tool`, so listing it reveals nothing."""
     names = set()
     marker = 'Callable as tool("<name>", ...): '
     for line in text.splitlines():
         line = line.strip()
         if line.startswith("def "):
             nm = line[4:].split("(", 1)[0]
-            if nm not in ("print", "tool"):
+            if nm not in ("print", "tool", "try_tool"):
                 names.add(nm)
         if marker in line:
             for n in line.split(marker, 1)[1].split(","):
@@ -495,6 +497,31 @@ def test_list_tool_signatures_is_filtered_to_the_allowlist(daimonos_factory, tmp
     assert parsed <= set(names), (parsed, names)
     assert {"read_file", "search", "exec"} <= parsed, (parsed, text)
     assert "write_file" not in parsed and "ls" not in parsed, parsed
+
+
+def test_try_tool_cannot_reach_an_unlisted_tool(daimonos_factory, tmp_path):
+    """R3 / ADR-023: `try_tool` (vikunja #1751) reports failure as data instead of
+    ending the script, so it must not become a way around the allowlist. It
+    dispatches through the same `dispatch_tool_by_name` policy gate as `tool()`;
+    an unlisted name comes back as `ok: False` rather than running.
+
+    This is why `try_tool` is listed in the signature dump even under an
+    allowlist: it is a language builtin like `tool`/`print`, and listing it
+    reveals no unlisted tool.
+    """
+    names = ["execute_script", "read_file", "list_tool_signatures"]
+    allowlist = _write_allowlist(tmp_path, names)
+    client = daimonos_factory(tmp_path, args=["--tool-allowlist", str(allowlist)])
+    target = tmp_path / "must_not_exist.txt"
+    res = client.call_tool(
+        "execute_script",
+        {"code": f'result = try_tool("write_file", path="{target}", content="x")'},
+    )
+    text = res["content"][0]["text"]
+    payload = json.loads(text)["result"]
+    assert payload["ok"] is False, text
+    assert "allowlist" in payload["error"], text
+    assert not target.exists(), "try_tool ran an unlisted tool"
 
 
 def test_server_instructions_signatures_are_filtered(daimonos_binary, tmp_path):

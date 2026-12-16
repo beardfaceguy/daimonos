@@ -1670,7 +1670,7 @@ fn spawn_notify_tools_changed(runtime: &Arc<dyn McpServer>) {
 async fn run_execute_script(
     session: Arc<Mutex<Session>>,
     args: &Value,
-) -> Result<script::ScriptResult, String> {
+) -> Result<script::ScriptResult, script::ScriptFailure> {
     // FR-02 (WP06, ADR-023): execute_script is itself a composite tool and must
     // be on the explicit allowlist; otherwise refuse the whole call before any
     // Starlark runs (a fabricated call to an unlisted composite never executes).
@@ -1681,7 +1681,8 @@ async fn run_execute_script(
             "tool": "execute_script",
             "retryable": false,
         })
-        .to_string());
+        .to_string()
+        .into());
     }
     // FR-07 (ADR-022): execute_script is opaque — its inner effects cannot be
     // mediated — so refuse it before any Starlark runs when the workspace is
@@ -1695,7 +1696,8 @@ async fn run_execute_script(
             "tool": "execute_script",
             "retryable": false,
         })
-        .to_string());
+        .to_string()
+        .into());
     }
     session
         .lock()
@@ -1728,7 +1730,9 @@ async fn run_execute_script(
 
 /// Convert the Send-safe script outcome only after all handler awaits finish;
 /// `CallToolError` itself is not Send.
-fn script_result_to_content(script_result: Result<script::ScriptResult, String>) -> (String, bool) {
+pub(crate) fn script_result_to_content(
+    script_result: Result<script::ScriptResult, script::ScriptFailure>,
+) -> (String, bool) {
     match script_result {
         Ok(result) => {
             let mut response = json!({"result": result.value});
@@ -1737,7 +1741,15 @@ fn script_result_to_content(script_result: Result<script::ScriptResult, String>)
             }
             (serde_json::to_string(&response).unwrap_or_default(), false)
         }
-        Err(error) => (error, true),
+        // #1751: a run that stopped early still reports the work it did. It
+        // stays an error — only the answer gets richer. A bare message is kept
+        // when there is nothing partial to show, so the many callers and tests
+        // that match on the message text are unaffected.
+        Err(failure) if !failure.logs.is_empty() => {
+            let response = json!({"error": failure.message, "logs": failure.logs});
+            (serde_json::to_string(&response).unwrap_or_default(), true)
+        }
+        Err(failure) => (failure.message, true),
     }
 }
 
@@ -3120,6 +3132,42 @@ mod tests {
                 tool.name
             );
         }
+    }
+
+    /// vikunja #1751: a script that failed partway now returns its partial work
+    /// inside `Ok`, so the converter is the thing that must still mark it an
+    /// error. Without this it reads as a clean success with a short result —
+    /// the fix for losing work would have become a fix for lying about it.
+    #[test]
+    fn a_partial_script_result_is_still_an_error() {
+        let (content, is_error) = script_result_to_content(Err(script::ScriptFailure {
+            message: "eval error: unknown tool 'no_such_tool_xyz'".into(),
+            logs: vec!["probe one done".into()],
+        }));
+        assert!(
+            is_error,
+            "a failed script must not report success: {content}"
+        );
+        assert!(
+            content.contains("probe one done"),
+            "the work done before the failure must reach the caller: {content}"
+        );
+        assert!(
+            content.contains("no_such_tool_xyz"),
+            "the failure itself must reach the caller: {content}"
+        );
+    }
+
+    /// The complement: a completed script is not marked an error just because
+    /// the field now exists.
+    #[test]
+    fn a_complete_script_result_is_not_an_error() {
+        let (content, is_error) = script_result_to_content(Ok(script::ScriptResult {
+            value: serde_json::json!({"a": 1}),
+            logs: vec![],
+        }));
+        assert!(!is_error, "{content}");
+        assert!(!content.contains("error"), "{content}");
     }
 
     #[test]

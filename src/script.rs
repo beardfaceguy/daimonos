@@ -98,6 +98,39 @@ pub struct ScriptResult {
     pub logs: Vec<String>,
 }
 
+/// A script run that did not finish, plus whatever it produced first
+/// (vikunja #1751).
+///
+/// The failure stays an `Err`. Carrying it as a field on a successful
+/// `ScriptResult` was tried first and is the trap this repository's
+/// fail-closed rule describes: a caller that does not know about the new field
+/// reads a failed script as a clean one. As an error, ignoring `logs` costs a
+/// caller the partial work — never a wrong verdict.
+#[derive(Debug, Clone, Default)]
+pub struct ScriptFailure {
+    pub message: String,
+    /// Whatever `print` emitted before the script stopped. Empty for a parse
+    /// error, timeout or thread panic, where there is no partial work.
+    pub logs: Vec<String>,
+}
+
+impl std::fmt::Display for ScriptFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Lets the existing `?` sites in this module keep returning bare strings for
+/// the failures that have no partial work to report.
+impl From<String> for ScriptFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            logs: Vec::new(),
+        }
+    }
+}
+
 /// Drop-guard that flips a cancellation `AtomicBool` when dropped.
 ///
 /// Held inside `execute()` for the lifetime of the future. Any path
@@ -156,7 +189,7 @@ pub async fn execute(
     code: &str,
     session: Arc<Mutex<Session>>,
     timeout: Duration,
-) -> Result<ScriptResult, String> {
+) -> Result<ScriptResult, ScriptFailure> {
     execute_with_op_count(code, session, timeout, Arc::new(AtomicUsize::new(0)), None).await
 }
 
@@ -169,7 +202,7 @@ pub async fn execute_with_op_count(
     timeout: Duration,
     op_count: Arc<AtomicUsize>,
     subcall: Option<SubcallEnv>,
-) -> Result<ScriptResult, String> {
+) -> Result<ScriptResult, ScriptFailure> {
     let code = code.to_string();
     let handle = tokio::runtime::Handle::current();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -184,13 +217,13 @@ pub async fn execute_with_op_count(
     let acquire_start = std::time::Instant::now();
     let permit = match tokio::time::timeout(timeout, script_semaphore().acquire_owned()).await {
         Ok(Ok(p)) => p,
-        Ok(Err(e)) => return Err(format!("acquire script thread slot: {e}")),
+        Ok(Err(e)) => return Err(format!("acquire script thread slot: {e}").into()),
         Err(_) => {
-            return Err(format!(
+            return Err(ScriptFailure::from(format!(
                 "script timeout after {} ms (no script thread slot available — \
                  max_script_threads reached)",
                 timeout.as_millis()
-            ))
+            )))
         }
     };
 
@@ -207,14 +240,14 @@ pub async fn execute_with_op_count(
     // reporting a misleading "0 ms" timeout.
     let remaining = timeout.saturating_sub(acquire_start.elapsed());
     if remaining.is_zero() {
-        return Err(format!(
+        return Err(ScriptFailure::from(format!(
             "script timeout after {} ms (entire budget consumed acquiring \
              thread slot)",
             timeout.as_millis()
-        ));
+        )));
     }
 
-    let (tx, rx) = tokio::sync::oneshot::channel::<Result<ScriptResult, String>>();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<ScriptResult, ScriptFailure>>();
 
     // Carry the caller's tracing context (the `agent.prompt` / `tool.call`
     // span, when execute_script runs under the internal agent loop) onto the
@@ -240,18 +273,20 @@ pub async fn execute_with_op_count(
             });
             let _ = tx.send(result);
         })
-        .map_err(|e| format!("spawn script thread: {e}"))?;
+        .map_err(|e| ScriptFailure::from(format!("spawn script thread: {e}")))?;
 
     match tokio::time::timeout(remaining, rx).await {
         Ok(Ok(r)) => r,
         // The sender is dropped without sending only if the script
         // thread panicked before reaching `tx.send`. Surface that
         // rather than the vaguer "exited without result".
-        Ok(Err(_)) => Err("script thread panicked before producing a result".to_string()),
+        Ok(Err(_)) => Err("script thread panicked before producing a result"
+            .to_string()
+            .into()),
         // Cancel-on-drop will flip the flag when `_cancel_guard`
         // unwinds at function return; no explicit `cancel.store`
         // needed here.
-        Err(_) => Err(format!("script timeout after {} ms", timeout.as_millis())),
+        Err(_) => Err(format!("script timeout after {} ms", timeout.as_millis()).into()),
     }
 }
 
@@ -421,7 +456,7 @@ fn run_starlark(
     cancel: Arc<AtomicBool>,
     op_count: Arc<AtomicUsize>,
     subcall: Option<SubcallEnv>,
-) -> Result<ScriptResult, String> {
+) -> Result<ScriptResult, ScriptFailure> {
     let code = normalize_string_literals(code);
     let ast = match AstModule::parse("script", code.clone(), &Dialect::Standard) {
         Ok(ast) => ast,
@@ -433,7 +468,7 @@ fn run_starlark(
             )
             .map_err(|retry_error| format!("parse error: {retry_error}"))?
         }
-        Err(error) => return Err(format!("parse error: {error}")),
+        Err(error) => return Err(format!("parse error: {error}").into()),
     };
 
     let globals = build_globals(session, handle, cancel, op_count, subcall);
@@ -441,13 +476,43 @@ fn run_starlark(
 
     PRINT_LOG.with(|log| log.borrow_mut().clear());
 
-    {
+    // #1751: an eval error used to return here, discarding the print log and
+    // any `result` already set — so a batch that failed on its third of five
+    // probes answered with nothing at all, and an agent had to fall back to one
+    // tool call per script. Hold the failure and report it beside the work.
+    let eval_error = {
         let mut eval = Evaluator::new(&module);
         eval.eval_module(ast, &globals)
-            .map_err(|e| format!("eval error: {e}"))?;
+            .err()
+            .map(|e| format!("eval error: {e}"))
+    };
+
+    // #1751: the work is read before the failure returns. This used to `?` out
+    // on the error, discarding the print log — so a batch that failed on its
+    // third of five probes answered with nothing at all, and an agent fell back
+    // to one tool call per script, which is what batching exists to avoid.
+    //
+    // A failed run is NOT frozen: `Module::freeze` panics on an unassigned
+    // slot, which is exactly what an undefined variable leaves behind, so
+    // freezing here traded this bug for a script-thread panic. The log is the
+    // salvage that matters anyway — a script assigns `result` last, so an
+    // aborted run has nothing there to recover.
+    if let Some(message) = eval_error {
+        return Err(ScriptFailure {
+            message,
+            logs: PRINT_LOG.with(|log| log.borrow().clone()),
+        });
     }
 
-    let frozen = module.freeze().map_err(|e| format!("freeze: {e:?}"))?;
+    // A failed run is NOT frozen. `Module::freeze` panics on an unassigned
+    // slot, which is exactly what an undefined variable leaves behind, so
+    // freezing after an eval error traded this bug for a script-thread panic —
+    // a worse failure than the one #1751 reports. The print log is the salvage
+    // that matters anyway: a script assigns `result` last, so an aborted run
+    // has nothing there to recover.
+    let frozen = module
+        .freeze()
+        .map_err(|e| ScriptFailure::from(format!("freeze: {e:?}")))?;
 
     // Extract `result` variable, or fall back to None.
     let json_val = if let Ok(result_val) = frozen.get("result") {
@@ -897,6 +962,50 @@ fn run_registry_tool(
     Ok(resp)
 }
 
+/// Build the `try_tool` answer: `{ok: True, result: ...}` on success, and
+/// `{ok: False, error: "..."}` on any failure, so a script can branch on the
+/// outcome instead of dying on it (vikunja #1751).
+///
+/// `ok` and the payload are separate keys on purpose. Merging the tool's own
+/// dict into this one would collide the moment a tool returns its own `ok`.
+fn try_tool_dict<'v>(
+    outcome: Result<Response, anyhow::Error>,
+    heap: &'v Heap,
+) -> anyhow::Result<Dict<'v>> {
+    let mut map = starlark::collections::SmallMap::new();
+    let put = |map: &mut starlark::collections::SmallMap<_, _>, key: &str, value| {
+        let key = heap.alloc_str(key).to_value();
+        let hashed = key.get_hashed().expect("string key");
+        map.insert_hashed(hashed, value);
+    };
+    match outcome {
+        Ok(resp) if resp.ok => {
+            put(&mut map, "ok", StarlarkValue::new_bool(true));
+            let payload = match resp.d {
+                Some(data) => json_to_starlark(&data, heap),
+                None => StarlarkValue::new_none(),
+            };
+            put(&mut map, "result", payload);
+        }
+        // Dispatched and reported failure: the detail is the response message.
+        Ok(resp) => {
+            put(&mut map, "ok", StarlarkValue::new_bool(false));
+            let message = resp.m.unwrap_or_else(|| "unknown error".into());
+            put(&mut map, "error", heap.alloc_str(&message).to_value());
+        }
+        // Never dispatched at all, e.g. an unknown tool name.
+        Err(error) => {
+            put(&mut map, "ok", StarlarkValue::new_bool(false));
+            put(
+                &mut map,
+                "error",
+                heap.alloc_str(&error.to_string()).to_value(),
+            );
+        }
+    }
+    Ok(Dict::new(map))
+}
+
 fn response_to_starlark_dict<'v>(resp: Response, heap: &'v Heap) -> anyhow::Result<Dict<'v>> {
     if !resp.ok {
         let msg = resp.m.unwrap_or_else(|| "unknown error".into());
@@ -1235,6 +1344,28 @@ fn tool_functions(builder: &mut GlobalsBuilder) {
         let args = starlark_to_json(kwargs, heap);
         let resp = dispatch_tool_by_name(tool_name, &args)?;
         response_to_starlark_dict(resp, heap)
+    }
+
+    /// Call any native tool by name, reporting failure as data instead of
+    /// ending the script (vikunja #1751).
+    ///
+    /// Starlark has no `try`/`except`, and every failure inside `tool()` — an
+    /// unknown name, or a tool that ran and reported an error — is fatal to the
+    /// whole program. A script that probes several things therefore could not be
+    /// written at all: one bad call discarded every result before it, so the
+    /// workaround was one tool call per script, which is what batching exists to
+    /// avoid.
+    ///
+    /// Returns `{ok: True, result: ...}` or `{ok: False, error: "..."}`. Use
+    /// `tool()` when a failure should stop the script, and this when it should
+    /// not.
+    fn try_tool<'v>(
+        #[starlark(require = pos)] tool_name: &str,
+        #[starlark(kwargs)] kwargs: StarlarkValue<'v>,
+        heap: &'v Heap,
+    ) -> anyhow::Result<Dict<'v>> {
+        let args = starlark_to_json(kwargs, heap);
+        try_tool_dict(dispatch_tool_by_name(tool_name, &args), heap)
     }
 
     fn read_file<'v>(
@@ -1620,6 +1751,9 @@ pub fn tool_signatures_filtered(confined: bool, allow: &dyn Fn(&str) -> bool) ->
         // keyword: `tool(name="register_agent")` fails, and several tools take a
         // `name` argument of their own that would collide with it.
         "def tool(tool_name: str, /, **kwargs) -> dict: ...  # any native tool, e.g. tool(\"register_agent\", name=\"BlueLake\")",
+        // #1751: the non-fatal variant. Starlark has no try/except, so without
+        // this a script cannot probe anything it is not already sure of.
+        "def try_tool(tool_name: str, /, **kwargs) -> dict: ...  # never raises; {ok: True, result: ...} or {ok: False, error: ...}",
     ];
     // Every opcode-backed tool is listed below from the registry. Plugin/meta
     // tools also work through `tool()` even when they have a dedicated binding.
@@ -1644,7 +1778,7 @@ pub fn tool_signatures_filtered(confined: bool, allow: &dyn Fn(&str) -> bool) ->
                 .strip_prefix("def ")
                 .and_then(|text| text.split('(').next())
                 .unwrap_or("");
-            if name == "print" || name == "tool" {
+            if name == "print" || name == "tool" || name == "try_tool" {
                 return true;
             }
             (!confined || crate::path_policy::tool_allowed(name)) && allow(name)
@@ -1749,7 +1883,8 @@ mod tests {
             Duration::from_secs(5),
         )
         .await
-        .expect_err("an unknown tool name should fail");
+        .expect_err("an unknown tool name should fail")
+        .message;
         assert!(
             error.contains("no_such_tool"),
             "error should name the tool, got {error}"
@@ -1768,7 +1903,8 @@ mod tests {
             Duration::from_secs(5),
         )
         .await
-        .expect_err("remote integrations are not script bindings");
+        .expect_err("remote integrations are not script bindings")
+        .message;
         assert!(error.contains("mcp__linear__get_user"));
         assert!(error.contains("native/local"));
         assert!(error.contains("direct"));
@@ -1874,12 +2010,136 @@ result = True
         assert_eq!(result.value, serde_json::json!(true));
     }
 
+    /// vikunja #1751: a failing inner tool aborted the whole script and
+    /// everything computed before it was discarded — the print log included,
+    /// because `run_starlark` captured it only after the `?` on
+    /// `eval_module`. The log is the one channel an agent can use to salvage
+    /// partial work, and it was lost on exactly the path where it mattered.
+    #[tokio::test]
+    async fn a_failed_inner_tool_keeps_the_work_done_before_it() {
+        let session = test_session();
+        let code = r#"
+print("probe one done")
+print("probe two done")
+tool("no_such_tool_xyz")
+print("never reached")
+result = "unreachable"
+"#;
+        let failure = execute(code, session, Duration::from_secs(5))
+            .await
+            .expect_err("a failed inner tool must still fail the call");
+        assert_eq!(
+            failure.logs,
+            vec!["probe one done", "probe two done"],
+            "print output before the failure was discarded"
+        );
+        assert!(
+            failure.message.contains("no_such_tool_xyz"),
+            "the error must name the failing tool: {}",
+            failure.message
+        );
+    }
+
+    /// The second abort path: a tool that dispatched cleanly and *reported*
+    /// failure became a fatal script error too, via `response_to_starlark_dict`
+    /// turning any `!resp.ok` into an `Err`. Same loss, different route.
+    #[tokio::test]
+    async fn a_tool_that_ran_and_failed_also_keeps_prior_work() {
+        let session = test_session();
+        let code = r#"
+print("before")
+tool("read_file", path="/nonexistent/definitely/not/here")
+result = "unreachable"
+"#;
+        let failure = execute(code, session, Duration::from_secs(5))
+            .await
+            .expect_err("a reported tool failure must still fail the call");
+        assert_eq!(failure.logs, vec!["before"]);
+        assert!(
+            !failure.message.is_empty(),
+            "the reported failure must carry a message"
+        );
+    }
+
+    /// A script that completes carries no error, so a caller can tell the two
+    /// apart without parsing the message.
+    #[tokio::test]
+    async fn a_clean_script_reports_no_error() {
+        let session = test_session();
+        let result = execute("result = 1", session, Duration::from_secs(5))
+            .await
+            .expect("a clean script must not fail");
+        assert_eq!(result.value, serde_json::json!(1));
+    }
+
+    /// #1751 option 2: with no `try`/`except` in Starlark and every failure
+    /// fatal, a defensive multi-probe script could not be written at all. The
+    /// reported workaround was one tool call per script, which is exactly the
+    /// batching `execute_script` exists to replace.
+    #[tokio::test]
+    async fn try_tool_reports_failure_as_data_and_the_script_continues() {
+        let session = test_session();
+        let code = r#"
+probes = []
+bad = try_tool("no_such_tool_xyz")
+probes.append(bad["ok"])
+missing = try_tool("read_file", path="/nonexistent/definitely/not/here")
+probes.append(missing["ok"])
+good = try_tool("workspace_info")
+probes.append(good["ok"])
+result = {"probes": probes, "bad_error": bad["error"], "good_has_result": "result" in good}
+"#;
+        let result = execute(code, session, Duration::from_secs(5))
+            .await
+            .expect("try_tool must not abort the script");
+        assert_eq!(
+            result.value["probes"],
+            serde_json::json!([false, false, true]),
+            "each probe must report its own outcome: {}",
+            result.value
+        );
+        assert!(
+            result.value["bad_error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("no_such_tool_xyz"),
+            "the failure detail must reach the script: {}",
+            result.value
+        );
+        assert_eq!(
+            result.value["good_has_result"],
+            serde_json::json!(true),
+            "a successful try_tool must carry the tool's own result"
+        );
+    }
+
+    /// Guards the #1751 change itself: holding the eval error means the module
+    /// is now frozen after a failed run. An undefined variable leaves a module
+    /// slot unassigned, and freezing that panicked the script thread — a far
+    /// worse failure than the one being fixed.
+    #[tokio::test]
+    async fn an_undefined_variable_is_an_error_not_a_thread_panic() {
+        let session = test_session();
+        let result = execute("result = no_such_variable", session, Duration::from_secs(5)).await;
+        let failure = result.expect_err("an undefined variable is an error");
+        assert!(
+            !failure.message.contains("panicked"),
+            "the script thread must not panic on an undefined variable: {}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("no_such_variable"),
+            "expected the undefined name in the error: {}",
+            failure.message
+        );
+    }
+
     #[tokio::test]
     async fn execute_syntax_error() {
         let session = test_session();
         let result = execute("def (", session, Duration::from_secs(5)).await;
         assert!(result.is_err());
-        let err = result.unwrap_err();
+        let err = result.unwrap_err().message;
         assert!(
             err.contains("parse error"),
             "expected parse error, got: {err}"
@@ -2105,7 +2365,7 @@ result = runaway()
         let elapsed = start.elapsed();
 
         assert!(result.is_err(), "expected timeout error, got {:?}", result);
-        let err = result.unwrap_err();
+        let err = result.unwrap_err().message;
         assert!(
             err.contains("timeout"),
             "expected 'timeout' substring in error: {err}"
@@ -2348,6 +2608,27 @@ result = {"lines": lines, "status": "ok"}
         assert!(sigs.contains("discord"));
     }
 
+    /// vikunja #1751: a builtin the model is never told about does not exist as
+    /// far as it is concerned. The signature list is hand-maintained, and its
+    /// filter drops any name that is not a registry tool unless it is named
+    /// explicitly — which `try_tool`, being a mechanism rather than a tool, is
+    /// not.
+    #[test]
+    fn tool_signatures_advertise_try_tool() {
+        let sigs = tool_signatures();
+        assert!(
+            sigs.contains("def try_tool("),
+            "try_tool is callable but undocumented, so no model will use it:\n{sigs}"
+        );
+        // Under an explicit allowlist it must still be listed: it is how a
+        // script reaches any permitted tool without dying on failure.
+        let none_allowed = tool_signatures_filtered(false, &|_| false);
+        assert!(
+            none_allowed.contains("def try_tool("),
+            "try_tool vanished under an allowlist:\n{none_allowed}"
+        );
+    }
+
     // --- normalize_string_literals ---
 
     #[test]
@@ -2583,7 +2864,8 @@ result = {"lines": lines, "status": "ok"}
             Duration::from_secs(5),
         )
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .message;
         assert!(err.contains("llm_query unavailable"), "got: {err}");
     }
 
@@ -2626,7 +2908,8 @@ result = {"lines": lines, "status": "ok"}
             Some(env),
         )
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .message;
         assert!(err.contains("budget exhausted"), "got: {err}");
     }
 
@@ -2645,7 +2928,8 @@ result = {"lines": lines, "status": "ok"}
             Some(env),
         )
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .message;
         assert!(err.contains("max_script_subcall_batch"), "got: {err}");
     }
 
@@ -2677,7 +2961,8 @@ result = {"lines": lines, "status": "ok"}
             Some(env),
         )
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .message;
         assert!(err.contains("refused"), "got: {err}");
     }
 }
