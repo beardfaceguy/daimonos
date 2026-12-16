@@ -446,3 +446,24 @@ R2. On S2 (`background` has no `list`): agreed and deliberately out of scope. Se
 R3. On S3 (the warning naming a tool an allowlist may exclude): acknowledged, not changed. `background` is Terse-tier and exposed by default, so the advice is followable in every default configuration; under an explicit `--tool-allowlist` that omits it the model would get `tool_not_allowed` on the attempt, which is itself a clear answer. Rewording the message to describe a mechanism instead of naming the tool would cost the actionable part, which is the whole point of the warning.
 
 **Requesting:** RE-REVIEW
+
+<!-- event id="round2-generated-review" reviewer.model="claude-opus-4.6" reviewer.provider="anthropic" reviewer.validation_attempts="1" -->
+## Review Response — Round 2
+**Position:** AGREE
+
+### Blocking Concerns
+None.
+
+### Non-Blocking Suggestions
+None.
+
+### Responses to Prior Points
+Re B1: The split into `settle_group()` (probe + retire, called from wait/try_wait/terminate) and `finish_group()` (retire only, called from Drop) is exactly the right decomposition. The doc comment on `settle_group` names the three latency-sensitive Drop paths and explains why they must not probe -- this is clear enough that a future maintainer won't re-merge them. Satisfied.
+Re B2: Returning `false` on non-Linux is the correct choice, and the comment citing the repository's own `fail-closed-fallbacks.mdc` rule is a strong justification that will survive future review. The behaviour on Darwin is now identical to what shipped before this PR (silence), so there is no regression. Satisfied.
+Re R1: Agreed. Recording the asymmetry on the task is the right level of action for a bug-fix PR; reshaping the timeout response would be scope creep. No objection.
+Re R2: Agreed. A `list` opcode touches three files and is clearly a feature. Filing it separately is correct.
+Re R3: Fair enough. The `tool_not_allowed` error is itself a clear signal, and softening the warning to avoid naming the tool would reduce its actionability in the default (and overwhelmingly common) configuration. No objection.
+B1: resolved
+B2: resolved
+
+**Verdict:** APPROVE
