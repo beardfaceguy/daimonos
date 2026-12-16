@@ -1,0 +1,46 @@
+diff --git a/AGENTS.md b/AGENTS.md
+@@ B1: source path replaced with the ADR; S1: tightened to two paragraphs
+-> **Note:** The workspace is the default base for relative paths and the
+-> trigram search index. It is **not** a filesystem boundary -- daimonos can
+-> read, write, and exec any path on the system. There is no confinement.
++> **Note:** By default the workspace is the base for relative paths and the
++> trigram search index, **not** a filesystem boundary -- daimonos can read,
++> write, and exec any path on the system.
++>
++> Confinement is opt-in: `--confine-paths` restricts filesystem access to a
++> fixed root and `--confine-root <PATH>` sets it (passing a root also enables
++> confinement), while `--read-only` prohibits every workspace mutation. All are
++> global flags, default off -- see
++> [ADR-022](docs/adr/022-shared-filesystem-authority.md). Do not assume any of
++> them is in effect.
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+@@ S2: editor's note recording that the distributed copy differs
+ ## [0.2.1] - 2026-12-15
+ 
++<!-- Corrected 2026-12-16: the two vikunja #1612 entries were originally
++     filed under [Unreleased]. They shipped in 0.2.1 -- the tag and master are
++     the same commit -- so the copy distributed with the 0.2.1 artifacts
++     understates that release. Entries are ordered by merge date. -->
++
+ ### Added
+ 
+ - `execute_script` gains `try_tool(name, ...)` [...]
++
++- `background`, a tool for a command that must outlive the call [...] (vikunja #1612).
+ 
+ ### Fixed
+ 
++- `exec` no longer reports plain success for a background process it destroyed.
++  [...] (vikunja #1612).
++
+ - A script whose inner tool call fails no longer discards the work it did first.
+ - A tool call that carries no tool name is answered as the malformed call it is,
+
+Unchanged from round 1: the entry relocation itself, and the empty
+`[Unreleased]` section left behind.
+
+Re-verified after these edits: `grep -c path_policy AGENTS.md` is 0, only
+AGENTS.md and CHANGELOG.md are modified, no version file is touched,
+`release-version.sh` reports 0.2.1 and exits 0, and
+`tests/test_release_version.py` passes 12/12.
