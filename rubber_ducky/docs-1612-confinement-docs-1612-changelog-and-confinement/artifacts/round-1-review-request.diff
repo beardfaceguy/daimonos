@@ -1,0 +1,52 @@
+diff --git a/AGENTS.md b/AGENTS.md
+@@ -36,3 +36,11 @@
+-> **Note:** The workspace is the default base for relative paths and the
+-> trigram search index. It is **not** a filesystem boundary -- daimonos can
+-> read, write, and exec any path on the system. There is no confinement.
++> **Note:** By default the workspace is the base for relative paths and the
++> trigram search index, **not** a filesystem boundary -- daimonos can read,
++> write, and exec any path on the system.
++>
++> Confinement exists, but is opt-in. `--confine-paths` restricts local
++> filesystem access to a fixed root, and `--confine-root <PATH>` sets that root
++> (defaulting to the workspace; passing it explicitly also enables
++> confinement). Both are global flags, default off, and are enforced through
++> `src/path_policy.rs` -- see ADR-022. `--read-only` separately prohibits every
++> workspace mutation. Do not assume either is in effect: unless a run sets
++> them, there is no boundary.
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+@@ -8,24 +8,22 @@
+ ## [Unreleased]
+ 
+-### Added
+-
+-- `background`, a tool for a command that must outlive the call: actions
+-  `start`, `poll` and `kill`. [...]
+-
+-### Fixed
+-
+-- `exec` no longer reports plain success for a background process it destroyed.
+-  [...]
+-
+ ## [0.2.1] - 2026-12-15
+ 
+ ### Added
+ 
+ - `execute_script` gains `try_tool(name, ...)` [...]
+ 
++- `background`, a tool for a command that must outlive the call: actions
++  `start`, `poll` and `kill`. The opcodes behind it (9, 10, 11) have always
++  implemented background jobs, but were never exported [...] (vikunja #1612).
++
+ ### Fixed
+ 
++- `exec` no longer reports plain success for a background process it destroyed.
++  It owns its child's Unix process group and SIGKILLs the group once the call
++  settles, which is deliberate and unchanged [...] (vikunja #1612).
++
+ - A script whose inner tool call fails no longer discards the work it did first.
+   [...]
+ 
+ - A tool call that carries no tool name is answered as the malformed call it is,
+   [...]

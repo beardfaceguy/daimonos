@@ -33,9 +33,16 @@ cargo, docker, snapshots, and workspace introspection.
 - Use non-daimonos tools only when the target system is external to the
   workspace (for example Vikunja, GitHub, Atlassian, or web search).
 
-> **Note:** The workspace is the default base for relative paths and the
-> trigram search index. It is **not** a filesystem boundary — daimonos can
-> read, write, and exec any path on the system. There is no confinement.
+> **Note:** By default the workspace is the base for relative paths and the
+> trigram search index, **not** a filesystem boundary — daimonos can read,
+> write, and exec any path on the system.
+>
+> Confinement is opt-in: `--confine-paths` restricts filesystem access to a
+> fixed root and `--confine-root <PATH>` sets it (passing a root also enables
+> confinement), while `--read-only` prohibits every workspace mutation. All are
+> global flags, default off — see
+> [ADR-022](docs/adr/022-shared-filesystem-authority.md). Do not assume any of
+> them is in effect.
 
 ## What is Daimonos?
 

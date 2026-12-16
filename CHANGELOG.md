@@ -7,7 +7,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-15
+
+<!-- Corrected 2026-12-16: the two vikunja #1612 entries were originally
+     filed under [Unreleased]. They shipped in 0.2.1 -- the tag and master are
+     the same commit -- so the copy distributed with the 0.2.1 artifacts
+     understates that release. Entries are ordered by merge date. -->
+
 ### Added
+
+- `execute_script` gains `try_tool(name, ...)`, which reports a failed call as
+  `{ok: False, error: ...}` instead of ending the script. Starlark has no
+  `try`/`except` and every failure inside `tool()` is fatal, so a script that
+  probes anything it is not already sure of could not be written at all. It
+  dispatches through the same policy gate as `tool()`, so it cannot reach a tool
+  the run's allowlist refuses. `tool()` is unchanged and still fail-fast
+  (vikunja #1751).
 
 - `background`, a tool for a command that must outlive the call: actions
   `start`, `poll` and `kill`. The opcodes behind it (9, 10, 11) have always
@@ -29,20 +44,6 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   descendant from a zombie, and rather than accuse a successful command of
   destroying work that in fact finished, those platforms report nothing
   (vikunja #1612).
-
-## [0.2.1] - 2026-12-15
-
-### Added
-
-- `execute_script` gains `try_tool(name, ...)`, which reports a failed call as
-  `{ok: False, error: ...}` instead of ending the script. Starlark has no
-  `try`/`except` and every failure inside `tool()` is fatal, so a script that
-  probes anything it is not already sure of could not be written at all. It
-  dispatches through the same policy gate as `tool()`, so it cannot reach a tool
-  the run's allowlist refuses. `tool()` is unchanged and still fail-fast
-  (vikunja #1751).
-
-### Fixed
 
 - A script whose inner tool call fails no longer discards the work it did first.
   Any failure inside `execute_script` ends the Starlark program, and the print
