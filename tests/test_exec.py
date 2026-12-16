@@ -436,9 +436,15 @@ def test_background_list_names_the_signal_for_a_signalled_job(daimonos):
     Note the job signals itself: `kill` removes the entry, so a job stopped
     through the tool never appears in a listing at all. This branch is reached
     by a job that dies by signal on its own -- self-signalled, OOM-killed, or
-    killed by something outside the session."""
+    killed by something outside the session.
+
+    SIGKILL, not SIGTERM, because SIGKILL cannot be caught or handled and so
+    always kills the shell outright. With SIGTERM this test was
+    shell-dependent and failed in CI, where the shell handled the signal and
+    exited with code 143 (128+15) instead of dying by it -- which `bg_list`
+    then reported, correctly, as `exit: 143`."""
     daimonos.call_tool(
-        "background", {"action": "start", "command": "sh -c 'kill -TERM $$'"}
+        "background", {"action": "start", "command": "sh -c 'kill -KILL $$'"}
     )
 
     deadline = time.time() + 10
@@ -453,5 +459,5 @@ def test_background_list_names_the_signal_for_a_signalled_job(daimonos):
     else:
         raise AssertionError("the signalled job never showed as not running")
 
-    assert jobs[0].get("signal") == 15, jobs
+    assert jobs[0].get("signal") == 9, jobs
     assert "exit" not in jobs[0], jobs
