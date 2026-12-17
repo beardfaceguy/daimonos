@@ -82,6 +82,12 @@ pub fn schema(op: &Op) -> Response {
         ),
         op_schema(11, "kill", "Kill background process", &[("n", "pid", true)]),
         op_schema(
+            28,
+            "bg_list",
+            "List background jobs (observation only; does not reap or kill)",
+            &[],
+        ),
+        op_schema(
             12,
             "snap",
             "Create workspace snapshot (copies tracked files)",

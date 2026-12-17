@@ -899,7 +899,7 @@ pub fn all_tools() -> Vec<ToolDef> {
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["start", "poll", "kill"]},
+                    "action": {"type": "string", "enum": ["start", "poll", "kill", "list"]},
                     "command": {"type": "string"},
                     "args": {"type": "array", "items": {"type": "string"}},
                     "cwd": {"type": "string"},
@@ -924,6 +924,12 @@ pub fn all_tools() -> Vec<ToolDef> {
                     }
                     // A pid is not optional for these: defaulting it would act on
                     // a job the caller never named.
+                    // No pid: the listing is how a caller without one recovers it
+                    // (#1752).
+                    "list" => Ok(Request::Single(Op {
+                        c: protocol::op::BG_LIST,
+                        ..Default::default()
+                    })),
                     "poll" | "kill" => {
                         let pid = args
                             .get("pid")
@@ -1586,6 +1592,40 @@ mod tests {
     /// its child's process group at settlement, which left those clients with no
     /// supported way to run a long job at all -- and the unsupported way
     /// (`nohup ... &`) reported success while the work was destroyed.
+    #[test]
+    fn background_list_needs_no_pid(/* #1752 */) {
+        // The whole point of `list` is recovering a pid the caller lost, so it
+        // must not be the one action that demands one.
+        let req = build_request("background", &json!({"action": "list"}))
+            .expect("background must be a registry tool")
+            .expect("list takes no further arguments");
+        match req {
+            Request::Single(op) => {
+                assert_eq!(op.c, protocol::op::BG_LIST);
+                assert!(op.n.is_none(), "list must not carry a pid");
+                assert!(op.s.is_none(), "list must not carry a command");
+            }
+            _ => panic!("expected a single op"),
+        }
+    }
+
+    #[test]
+    fn background_list_opcode_is_its_own(/* #1752 */) {
+        // 27 looked free and is not: `APPEND` holds it, and the first version of
+        // this change shipped BG_LIST there -- caught only because two arms of one
+        // match made it an unreachable pattern. `GIT` (15) is deliberately not
+        // asserted here: it is deprecated, so naming it fails `clippy -D warnings`.
+        for (name, other) in [
+            ("APPEND", protocol::op::APPEND),
+            ("BG", protocol::op::BG),
+            ("POLL", protocol::op::POLL),
+            ("KILL", protocol::op::KILL),
+            ("SNAP_DELETE", protocol::op::SNAP_DELETE),
+        ] {
+            assert_ne!(protocol::op::BG_LIST, other, "BG_LIST collides with {name}");
+        }
+    }
+
     #[test]
     fn background_tool_maps_each_action_to_its_opcode() {
         let start = build_request(

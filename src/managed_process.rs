@@ -197,6 +197,19 @@ impl ManagedChild {
         Ok(status)
     }
 
+    /// Read the exit status without retiring the process group (#1752).
+    ///
+    /// [`Self::try_wait`] settles on a finished child, and settling SIGKILLs the
+    /// group -- so using it to *observe* a job would destroy the surviving
+    /// descendants of one that had already exited. An enumeration must not
+    /// change what it enumerates, so this reaps the child and stops there; the
+    /// group is still retired by whichever call concludes the job (`try_wait`,
+    /// `terminate`, or `Drop`). Tokio caches the status, so a later `try_wait`
+    /// returns the same value and settles then.
+    pub fn peek_status(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         let status = self.child.wait().await?;
         self.settle_group();
@@ -337,6 +350,10 @@ impl Drop for ManagedChild {
 /// Long-lived background child plus its bounded output-drain tasks.
 pub struct ManagedBackground {
     pub child: ManagedChild,
+    /// The command line this job was started with, kept so `background list`
+    /// can name a job whose pid the caller no longer has (#1752). Nothing else
+    /// records it: the spawn `label` is only `bg-<pid>`, for the artifact file.
+    pub command: String,
     /// Artifact file the output was drained to. `None` under no-spill
     /// (ADR-021, FR-11), where output is held in [`ManagedBackground::buffer`]
     /// and no file is written or advertised.
@@ -353,6 +370,7 @@ impl ManagedBackground {
         cfg: &ProcessConfig,
         label: &str,
         save_full_output: bool,
+        command_line: String,
     ) -> io::Result<Self> {
         // No-spill (ADR-021, FR-11): when the caller opted out of saved copies,
         // capture the child's output in a bounded in-memory buffer instead of a
@@ -412,6 +430,7 @@ impl ManagedBackground {
         };
         Ok(Self {
             child,
+            command: command_line,
             output_path,
             buffer,
             drains,
@@ -420,6 +439,12 @@ impl ManagedBackground {
 
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         self.child.try_wait()
+    }
+
+    /// Observation-only status, for `background list` (#1752). See
+    /// [`ManagedChild::peek_status`] for why a listing must not use `try_wait`.
+    pub fn peek_status(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.peek_status()
     }
 
     pub async fn terminate(mut self, grace: Duration) -> io::Result<ExitStatus> {
@@ -1100,6 +1125,38 @@ mod tests {
     /// after the executable name shift if the name is split wrongly, which
     /// yields another process's group -- a wrong answer, not a missing one.
     #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn try_wait_still_sees_the_status_after_peek_status_took_it(/* #1752 */) {
+        // `peek_status` is only safe because tokio caches the exit status, so
+        // the `try_wait` that concludes the job still observes it and still
+        // settles the group. If a tokio upgrade ever made the status
+        // single-read, a listing would silently consume it and the group would
+        // never be retired. This pins that assumption rather than trusting the
+        // doc comment on it.
+        let mut child = ManagedChild::spawn(Command::new("true").stdout(Stdio::null())).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let peeked = loop {
+            match child.peek_status().unwrap() {
+                Some(status) => break status,
+                None => {
+                    assert!(std::time::Instant::now() < deadline, "child never exited");
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        };
+        assert!(
+            !child.retired_descendants(),
+            "peek_status must not settle the group"
+        );
+
+        let concluded = child
+            .try_wait()
+            .unwrap()
+            .expect("try_wait must still see the status peek_status already read");
+        assert_eq!(concluded.code(), peeked.code());
+    }
+
     #[test]
     fn stat_parse_reads_group_and_state_past_an_awkward_name() {
         // pid (name) state ppid pgrp ...

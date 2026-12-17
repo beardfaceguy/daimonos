@@ -1,0 +1,157 @@
+diff --git a/src/managed_process.rs b/src/managed_process.rs
+@@ impl ManagedChild
+     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+         let status = self.child.try_wait()?;
+         if status.is_some() {
+             self.settle_group();
+         }
+         Ok(status)
+     }
++
++    /// Read the exit status without retiring the process group (#1752).
++    ///
++    /// [`Self::try_wait`] settles on a finished child, and settling SIGKILLs the
++    /// group -- so using it to *observe* a job would destroy the surviving
++    /// descendants of one that had already exited. An enumeration must not
++    /// change what it enumerates, so this reaps the child and stops there; the
++    /// group is still retired by whichever call concludes the job (`try_wait`,
++    /// `terminate`, or `Drop`). Tokio caches the status, so a later `try_wait`
++    /// returns the same value and settles then.
++    pub fn peek_status(&mut self) -> io::Result<Option<ExitStatus>> {
++        self.child.try_wait()
++    }
+
+@@ struct ManagedBackground
+ pub struct ManagedBackground {
+     pub child: ManagedChild,
++    /// The command line this job was started with, kept so `background list`
++    /// can name a job whose pid the caller no longer has (#1752). Nothing else
++    /// records it: the spawn `label` is only `bg-<pid>`, for the artifact file.
++    pub command: String,
+     pub output_path: Option<PathBuf>,
+
+@@ ManagedBackground::spawn signature and construction
+         cfg: &ProcessConfig,
+         label: &str,
+         save_full_output: bool,
++        command_line: String,
+     ) -> io::Result<Self> {
+@@
+         Ok(Self {
+             child,
++            command: command_line,
+             output_path,
+
+@@ impl ManagedBackground
+     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+         self.child.try_wait()
+     }
++
++    /// Observation-only status, for `background list` (#1752). See
++    /// [`ManagedChild::peek_status`] for why a listing must not use `try_wait`.
++    pub fn peek_status(&mut self) -> io::Result<Option<ExitStatus>> {
++        self.child.peek_status()
++    }
+
+diff --git a/src/protocol.rs b/src/protocol.rs
+     pub const KILL: u8 = 11;
++    /// Enumerate this session's background jobs (#1752). Appended at the next
++    /// free number rather than beside BG/POLL/KILL, which 9-11 fill. 0-27 are
++    /// taken -- including `APPEND` at 27 and the reserved, undispatched `GIT`
++    /// at 15, which must not be built on -- so this is 28.
++    pub const BG_LIST: u8 = 28;
+
+diff --git a/src/ops/mod.rs b/src/ops/mod.rs
+         protocol::op::KILL => exec_ops::kill(session, &op).await,
++        protocol::op::BG_LIST => exec_ops::bg_list(session).await,
+
+diff --git a/src/ops/schema.rs b/src/ops/schema.rs
+         op_schema(11, "kill", "Kill background process", &[("n", "pid", true)]),
++        op_schema(28, "bg_list", "List background jobs", &[]),
+
+diff --git a/src/ops/exec_ops.rs b/src/ops/exec_ops.rs
++/// Render a command and its arguments for identification in a listing (#1752).
++///
++/// For naming a job, not for re-execution: an argument containing spaces is not
++/// quoted, so the rendering is not round-trippable back into argv.
++fn display_command(command: &str, args: &[String]) -> String {
++    if args.is_empty() {
++        return command.to_string();
++    }
++    format!("{command} {}", args.join(" "))
++}
++
++/// Enumerate this session's background jobs (#1752).
++///
++/// Observation only. It reports a finished job rather than reaping it, and uses
++/// `peek_status` instead of `try_wait` precisely because settling SIGKILLs the
++/// process group: listing a job whose leader had exited would otherwise destroy
++/// descendants that were still running (#1612). Removal stays with `poll`.
++pub async fn bg_list(session: &mut Session) -> Response {
++    let mut pids: Vec<u32> = session.bg_processes.keys().copied().collect();
++    pids.sort_unstable();
++
++    let mut jobs = Vec::with_capacity(pids.len());
++    for pid in pids {
++        let Some(process) = session.bg_processes.get_mut(&pid) else {
++            continue;
++        };
++        let mut entry = json!({ "pid": pid, "command": process.command });
++        match process.peek_status() {
++            Ok(Some(exit)) => {
++                entry["running"] = json!(false);
++                entry["exit"] = json!(exit.code().unwrap_or(-1));
++            }
++            Ok(None) => {
++                entry["running"] = json!(true);
++            }
++            // Say the state is unknown rather than picking one.
++            Err(e) => {
++                entry["running"] = serde_json::Value::Null;
++                entry["error"] = json!(format!("status unavailable: {e}"));
++            }
++        }
++        if let Some(path) = &process.output_path {
++            entry["log"] = json!(path.to_string_lossy());
++        }
++        jobs.push(entry);
++    }
++
++    Response::ok(json!({ "jobs": jobs }))
++}
++
+@@ bg(): pass the command line through
+         &format!("bg-{pid}"),
+         session.cfg.tool_output.save_full_output,
++        display_command(&cmd, &args),
+     ) {
+
+diff --git a/src/tools.rs b/src/tools.rs
+-                    "action": {"type": "string", "enum": ["start", "poll", "kill"]},
++                    "action": {"type": "string", "enum": ["start", "poll", "kill", "list"]},
+@@
++                    // No pid: the listing is how a caller without one recovers it
++                    // (#1752).
++                    "list" => Ok(Request::Single(Op {
++                        c: protocol::op::BG_LIST,
++                        ..Default::default()
++                    })),
+                     "poll" | "kill" => {
+
+diff --git a/prompts/tool_descriptions.toml b/prompts/tool_descriptions.toml
+-action = "start, poll or kill"
++action = "start, poll, kill or list"
+ (full/terse descriptions gain `list`)
+
+diff --git a/src/ops/exec_ops.rs tests, src/tools.rs tests
++ bg_list_names_a_job_whose_pid_the_caller_lost
++ listing_a_finished_job_does_not_kill_its_descendants  (cfg(unix); proves liveness
++   positively, because a zombie answers kill(pid, 0))
++ background_list_needs_no_pid
++ background_list_opcode_is_its_own
+
+diff --git a/tests/test_exec.py b/tests/test_exec.py
++ test_background_list_recovers_a_pid_the_caller_lost  (uses only the listing's pid
++   to kill, then asserts the listing empties)
++ test_background_list_is_empty_with_no_jobs
++ test_background_list_takes_no_pid
