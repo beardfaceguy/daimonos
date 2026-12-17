@@ -438,13 +438,20 @@ def test_background_list_names_the_signal_for_a_signalled_job(daimonos):
     by a job that dies by signal on its own -- self-signalled, OOM-killed, or
     killed by something outside the session.
 
-    SIGKILL, not SIGTERM, because SIGKILL cannot be caught or handled and so
-    always kills the shell outright. With SIGTERM this test was
-    shell-dependent and failed in CI, where the shell handled the signal and
-    exited with code 143 (128+15) instead of dying by it -- which `bg_list`
-    then reported, correctly, as `exit: 143`."""
+    Two details are load-bearing, and earlier versions of this test got both
+    wrong (reporting `exit: 143`, then `exit: 137`, in CI only):
+
+    - `command` and `args` are passed separately. `build_command` wraps a
+      single spaced command in `sh -c`, so "sh -c '...'" becomes two shells:
+      the inner one dies by the signal and the outer reports it as an exit
+      code. Whether the outer execs the inner, collapsing them, is
+      shell-dependent -- hence passing locally and failing in CI. Split this
+      way, `sh` is the direct child and `$$` is its own pid.
+    - SIGKILL, not SIGTERM: SIGTERM can be handled, and a shell that handles
+      it exits with 128+15 instead of dying by it. SIGKILL cannot be caught."""
     daimonos.call_tool(
-        "background", {"action": "start", "command": "sh -c 'kill -KILL $$'"}
+        "background",
+        {"action": "start", "command": "sh", "args": ["-c", "kill -KILL $$"]},
     )
 
     deadline = time.time() + 10

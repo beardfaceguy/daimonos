@@ -1747,6 +1747,62 @@ mod tests {
         session.shutdown_processes().await;
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bg_list_names_the_signal_when_a_job_dies_by_one(/* #1752 */) {
+        // A signalled process has no exit code, so flattening it to `exit: -1`
+        // cannot be told apart from a genuine -1.
+        //
+        // `command` and `args` are split deliberately: `build_command` wraps a
+        // single spaced command in `sh -c`, which would make the dying shell a
+        // grandchild whose signal death the outer shell reports as an exit code
+        // (128+signal). Split this way `sh` is the direct child, and SIGKILL
+        // cannot be caught, so the death is a signal death everywhere.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.process.artifact_directory = Some(dir.path().join("logs").display().to_string());
+        let mut session = Session::new(dir.path().to_path_buf(), Arc::new(cfg));
+
+        assert!(
+            bg(
+                &mut session,
+                &Op {
+                    c: crate::protocol::op::BG,
+                    s: Some("sh".into()),
+                    a: Some(vec!["-c".into(), "kill -KILL $$".into()]),
+                    ..Op::default()
+                },
+            )
+            .await
+            .ok
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let entry = loop {
+            let listed = bg_list(&mut session).await;
+            let jobs = listed.d.as_ref().unwrap()["jobs"]
+                .as_array()
+                .unwrap()
+                .clone();
+            assert_eq!(jobs.len(), 1, "{jobs:?}");
+            if jobs[0]["running"] == serde_json::json!(false) {
+                break jobs[0].clone();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the signalled job never showed as not running: {jobs:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+
+        assert_eq!(entry["signal"], serde_json::json!(9), "{entry:?}");
+        assert!(
+            entry.get("exit").is_none(),
+            "a signalled job has no exit code: {entry:?}"
+        );
+        session.shutdown_processes().await;
+    }
+
     #[tokio::test]
     async fn bg_list_advertises_no_log_under_no_spill(/* #1752, ADR-021/FR-11 */) {
         // The listing must not point at an artifact that was never written.
