@@ -63,6 +63,15 @@ belong under `## [Unreleased]`. `Cargo.toml`, `Cargo.lock`, `server.json` and
 **It is not merged, and merging is the maintainer's call, not yours.** When it
 lands, close #1752 and record the commit there.
 
+### One red CI result on `master`, probably a flake
+
+The CI run for the `#314` merge (`606a678`, 2026-12-16) failed, and the only
+failing job was **MCP integration tests**; every other job passed. The same
+job passes on PR #315's branch, which is based on that exact commit, so this
+looks like a flake rather than a real break in `master` — but **it was never
+confirmed either way.** Check the latest `master` run before you assume the
+tree is green, and if the failure repeats, it is real and needs a task.
+
 Also open and stale: PRs **279** and **280**, both `DRAFT`, both CI
 experiments on userns mount tests from November (#1578). #280's own title says
 "do not merge".
