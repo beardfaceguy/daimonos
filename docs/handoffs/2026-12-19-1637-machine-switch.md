@@ -127,16 +127,16 @@ Two defects fell out of it and are **open and unstarted**:
 
 Read this section before you assume something is missing.
 
-- **Untracked files in `docs/handoffs/`**, which exist only on the old
-  machine: `2026-12-6-overview.md` and `rubber-ducky-reviewer-naming.md`,
-  both the maintainer's. Do not reconstruct them; ask if you need them.
-
-  The Konzern 0.2.1 handoff and its addendum **were** untracked when this
-  document was first written, and were committed shortly afterwards at the
-  maintainer's instruction — so `2026-12-16-daimonos-0.2.1-for-konzern.md`
-  and `2026-12-17-addendum-usage-and-provenance.md` do travel. Read the
-  addendum before the original: it supersedes the original's section 3,
-  whose provenance advice does not work (#1764).
+- **Nothing in `docs/handoffs/`.** Four files there were untracked when this
+  document was first written; all four were committed shortly afterwards at
+  the maintainer's instruction, so the whole directory travels. Two notes on
+  reading them:
+  - Read `2026-12-17-addendum-usage-and-provenance.md` **before**
+    `2026-12-16-daimonos-0.2.1-for-konzern.md`. The addendum supersedes the
+    original's section 3, whose provenance advice does not work (#1764).
+  - `2026-12-6-overview.md` opens with a notice saying which of its sections
+    are stale. Its orientation and conventions still hold; its "current state"
+    and "what to tackle next" do not.
 - **14 local branches** fully merged into `origin/master` with deleted
   upstreams (`docs/1612-…`, `fix/1612-…`, `release/0.2.0`, `release/0.2.1`,
   and others). They were deliberately left in place rather than pruned. On the
