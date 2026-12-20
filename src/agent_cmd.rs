@@ -731,12 +731,14 @@ pub async fn run_agent_with(
             external_session_id,
             oneshot_session_id: options.session.as_ref().map(|s| s.id().to_string()),
             task_prefix,
-            input_tokens: result.usage.input,
-            output_tokens: result.usage.output,
+            // The run document's accessors (ADR-041): an unreported count
+            // is stored as NULL, never as zero (vikunja #1763).
+            input_tokens: result.usage.reported_input_tokens(),
+            output_tokens: result.usage.reported_output_tokens(),
             reasoning_output_tokens: result.usage.reasoning_output,
             thinking_bytes: result.usage.thinking_bytes,
-            cache_read_tokens: result.usage.cache_read,
-            cache_write_tokens: result.usage.cache_write,
+            cache_read_tokens: result.usage.reported_cache_read(),
+            cache_write_tokens: result.usage.reported_cache_write(),
             stop_reason: result.stop_reason.as_str().to_string(),
             turns,
         });
@@ -1348,6 +1350,45 @@ mod tests {
             summary.total_runs, 1,
             "one agent run must be recorded in analytics"
         );
+    }
+
+    /// #1763: analytics must keep ADR-041's distinction. A count the provider
+    /// never reported is stored as NULL, not as a measured zero, so the
+    /// database agrees with the run document.
+    #[tokio::test]
+    async fn analytics_stores_unreported_usage_as_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test_analytics.db");
+        let store = Arc::new(AnalyticsStore::new(&db_path, 90).unwrap());
+
+        // Prompt and output reported, no cache split: the vLLM/Ollama shape.
+        let mut response = end_turn_with_text("done");
+        response.usage = Usage {
+            prompt_reported: true,
+            input: 40,
+            output_reported: true,
+            output: 9,
+            ..Usage::default()
+        };
+        let provider = MockProvider::new(vec![response]);
+        let mut a = args("unreported cache split");
+        a.analytics = Some(Arc::clone(&store));
+        let mut out = Vec::new();
+        run_agent(&provider, dir.path(), default_cfg(), a, &mut out)
+            .await
+            .unwrap();
+        drop(store);
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let row: [Option<i64>; 4] = conn
+            .query_row(
+                "SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+                 FROM agent_runs",
+                [],
+                |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
+            )
+            .unwrap();
+        assert_eq!(row, [Some(40), Some(9), None, None]);
     }
 
     #[tokio::test]

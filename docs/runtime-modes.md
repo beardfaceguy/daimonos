@@ -235,8 +235,9 @@ the document.
 | `duration_ms` | integer | Time from the start of the run function to the document. It includes the system prompt, the MCP server start, the agent loop, and the session save. It excludes the process start, the configuration, the provider setup, and the claim of the session. |
 
 `usage`, `stop_reason`, and `turns` cover this invocation only, and they have
-the same values as the `agent_runs` row of the run. `input_tokens` does not
-include the cached tokens.
+the same values as the `agent_runs` row of the run: a count that is `null` in
+the document is NULL in the row, never `0` (vikunja #1763). `input_tokens` does
+not include the cached tokens.
 
 Interactive controls include Up/Down prompt history, PageUp/PageDown transcript
 scrolling, Home/End jumps, and `/help`. Pass `--no-color` for monochrome

@@ -7,6 +7,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- The `agent_runs` analytics table stored `0` for a token count the provider
+  never reported, while the run document reports `null` for the same run, so
+  `cache_write_tokens` could read `null` in one and `0` in the other. The four
+  usage columns are now nullable and an unreported count is stored as NULL, the
+  distinction ADR-041 made in the provider layer. An existing `analytics.db` is
+  migrated on open by rebuilding the table; rows written before the migration
+  keep their stored values, since nothing recorded which of their zeros were
+  unknown. `daimonos --stats` prints `unknown` for a total no run reported,
+  notes how many runs had unreported usage, and computes the cache hit rate
+  only over runs that reported the cache split (vikunja #1763).
+
 ## [0.2.1] - 2026-12-15
 
 <!-- Corrected 2026-12-16: the two vikunja #1612 entries were originally
