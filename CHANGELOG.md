@@ -9,6 +9,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- With the `openrouter` provider, streamed replies now carry token counts from
+  gateways that send them only on request. Such a run reported `null` for every
+  token count, including `cache_read_tokens`, so a caller could not see whether
+  prompt caching worked. Streaming requests now send
+  `stream_options: {"include_usage": true}` (vikunja #1814).
+
 - With the `openrouter` provider, a reply cut off at the output token limit is
   reported as `max_tokens` instead of `error` with "unknown error". Chat
   completions marks such a reply with `finish_reason: "length"`, which was not

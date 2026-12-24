@@ -93,8 +93,6 @@ impl OpenRouterProvider {
         }
         let tools = tools_to_wire(&ctx.tools);
 
-        // No `stream_options`: OpenRouter deprecated `include_usage` (usage
-        // is now always included in the final SSE chunk automatically).
         let mut body = json!({
             "model": opts.model,
             "messages": messages,
@@ -109,6 +107,13 @@ impl OpenRouterProvider {
             "stream": stream,
         });
 
+        if stream {
+            // OpenRouter ignores this and always streams usage, but this adapter
+            // also serves other gateways, and some follow the OpenAI rule: no
+            // usage in a stream unless requested (vikunja #1814). OpenAI allows
+            // the field only when `stream` is true.
+            body["stream_options"] = json!({"include_usage": true});
+        }
         if let Some(t) = opts.temperature {
             body["temperature"] = json!(t);
         }
@@ -1992,6 +1997,52 @@ mod tests {
             matches!(&resp.content[0], ContentBlock::ToolCall { name, .. } if name == "read_file")
         );
         assert!(matches!(&resp.content[1], ContentBlock::ToolCall { name, .. } if name == "exec"));
+    }
+
+    /// vikunja #1814: some gateways stream usage only when asked to.
+    #[test]
+    fn streaming_request_asks_for_usage() {
+        let provider = OpenRouterProvider::new("k".into(), "http://unused".into()).unwrap();
+        let opts = reasoning_opts(ThinkingLevel::Off);
+        let body = provider.request_body(&reasoning_ctx(), &opts, true);
+        assert_eq!(body["stream_options"], json!({"include_usage": true}));
+    }
+
+    /// The OpenAI API rejects `stream_options` when `stream` is false.
+    #[test]
+    fn non_streaming_request_has_no_stream_options() {
+        let provider = OpenRouterProvider::new("k".into(), "http://unused".into()).unwrap();
+        let opts = reasoning_opts(ThinkingLevel::Off);
+        let body = provider.request_body(&reasoning_ctx(), &opts, false);
+        assert_eq!(body["stream"], false);
+        assert!(body.get("stream_options").is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_reads_usage_from_a_final_chunk_without_choices() {
+        let chunks = [
+            json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": null}], "usage": null}),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": null}),
+            json!({"choices": [], "usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 9,
+                "prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 5}
+            }}),
+        ];
+        let mut sse: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+        sse.push_str("data: [DONE]\n\n");
+        let (base_url, _) = mock_http_server("200 OK", "text/event-stream", sse).await;
+        let provider = OpenRouterProvider::new("k".into(), base_url).unwrap();
+
+        let opts = reasoning_opts(ThinkingLevel::Off);
+        let resp = provider.stream(&reasoning_ctx(), &opts, &mut |_| {}).await;
+
+        assert_eq!(resp.stop_reason, StopReason::EndTurn);
+        assert!(resp.usage.prompt_reported && resp.usage.output_reported);
+        assert_eq!(resp.usage.input, 15);
+        assert_eq!(resp.usage.cache_read, 100);
+        assert_eq!(resp.usage.cache_write, 5);
+        assert_eq!(resp.usage.output, 9);
     }
 
     #[test]
