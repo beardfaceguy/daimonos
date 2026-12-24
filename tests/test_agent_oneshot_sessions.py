@@ -211,6 +211,48 @@ def test_output_json_reports_a_context_overflow(daimonos_binary, tmp_path, fake_
     assert len(provider.requests) == 1
 
 
+# --- prompt-cache notice (vikunja #1813) ---
+
+CACHE_NOTICE = "prompt_cache_model_not_marked"
+
+
+def cache_run(binary, tmp_path, fake_provider, model, prompt_cache):
+    """Run two model calls with `--output json`. Return the run and its request bodies."""
+    provider = fake_provider([tool_reply("exec", {"command": "echo", "args": ["hi"]}), text_reply("finished")])
+    harness = Harness(binary, tmp_path, provider.port)
+    with harness.agent_env.open("a") as env:
+        env.write(f"DAIMONOS_AGENT_PROMPT_CACHE={prompt_cache}\n")
+    done = harness.agent("--model", model, "--output", "json", "run echo")
+    assert done.returncode == 0, done.stderr
+    assert len(provider.requests) == 2
+    return done, provider.requests
+
+
+def test_an_unmarked_model_is_reported_once_when_caching_is_on(daimonos_binary, tmp_path, fake_provider):
+    done, requests = cache_run(daimonos_binary, tmp_path, fake_provider, "test/model", "on")
+    assert "cache_control" not in json.dumps(requests)
+    notices = [line for line in done.stderr.splitlines() if CACHE_NOTICE in line]
+    assert len(notices) == 1, done.stderr
+    assert "test/model" in notices[0]
+
+    # The notice does not reach the result document.
+    doc = only_json_document(done.stdout)
+    assert doc["final_text"] == "finished"
+    assert CACHE_NOTICE not in done.stdout
+
+
+def test_no_cache_notice_when_caching_is_off(daimonos_binary, tmp_path, fake_provider):
+    done, requests = cache_run(daimonos_binary, tmp_path, fake_provider, "test/model", "off")
+    assert "cache_control" not in json.dumps(requests)
+    assert CACHE_NOTICE not in done.stderr
+
+
+def test_no_cache_notice_for_a_marked_gateway_model(daimonos_binary, tmp_path, fake_provider):
+    done, requests = cache_run(daimonos_binary, tmp_path, fake_provider, "claude-sonnet-5.6", "on")
+    assert [json.dumps(body).count('"cache_control"') for body in requests] == [1, 1]
+    assert CACHE_NOTICE not in done.stderr
+
+
 # --- named sessions (--session-id) ---
 
 def refusal(done):
