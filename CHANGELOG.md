@@ -7,6 +7,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- With the `openrouter` provider, a reply cut off at the output token limit is
+  reported as `max_tokens` instead of `error` with "unknown error". Chat
+  completions marks such a reply with `finish_reason: "length"`, which was not
+  recognised, so `DAIMONOS_AGENT_AUTO_CONTINUE` never applied to it either
+  (vikunja #1809).
+
 ## [0.2.1] - 2026-12-15
 
 <!-- Corrected 2026-12-16: the two vikunja #1612 entries were originally

@@ -526,6 +526,7 @@ def finish(reason):
 def test_only_an_error_stop_reason_exits_non_zero(daimonos_binary, tmp_path, fake_provider):
     cases = [
         (finish("stop"), "end_turn", 0),
+        (finish("length"), "max_tokens", 0),
         (finish("max_tokens"), "max_tokens", 0),
         (finish("content_filter"), "refusal", 0),
         (http_error(400, "bad request from the fake provider"), "error", 1),

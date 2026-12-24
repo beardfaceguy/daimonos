@@ -803,7 +803,8 @@ pub(crate) fn map_finish_reason(reason: Option<&str>) -> StopReason {
     match reason {
         Some("stop") | Some("end_turn") => StopReason::EndTurn,
         Some("tool_calls") => StopReason::ToolUse,
-        Some("max_tokens") => StopReason::MaxTokens,
+        // `length` is the chat completions value; some gateways send `max_tokens`.
+        Some("length") | Some("max_tokens") => StopReason::MaxTokens,
         Some("content_filter") | Some("refusal") => StopReason::Refusal,
         _ => StopReason::Error,
     }
@@ -1877,6 +1878,7 @@ mod tests {
         assert_eq!(map_finish_reason(Some("stop")), StopReason::EndTurn);
         assert_eq!(map_finish_reason(Some("end_turn")), StopReason::EndTurn);
         assert_eq!(map_finish_reason(Some("tool_calls")), StopReason::ToolUse);
+        assert_eq!(map_finish_reason(Some("length")), StopReason::MaxTokens);
         assert_eq!(map_finish_reason(Some("max_tokens")), StopReason::MaxTokens);
         assert_eq!(
             map_finish_reason(Some("content_filter")),
@@ -1887,6 +1889,18 @@ mod tests {
     }
 
     // --- StreamState (vikunja #957) ---
+
+    #[test]
+    fn stream_cut_off_at_the_token_limit_is_max_tokens() {
+        // Chat completions marks a cut-off reply with `length` (vikunja #1809).
+        let mut state = StreamState::default();
+        state
+            .on_chunk(&json!({"choices": [{"delta": {"content": "Half"}, "finish_reason": null}]}));
+        state.on_chunk(&json!({"choices": [{"delta": {}, "finish_reason": "length"}]}));
+        let response = state.finish();
+        assert_eq!(response.stop_reason, StopReason::MaxTokens);
+        assert_eq!(response.error_message, None);
+    }
 
     #[test]
     fn stream_text_deltas_accumulate_and_emit() {
