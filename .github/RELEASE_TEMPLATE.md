@@ -9,7 +9,7 @@ One-paragraph overview of why this release matters.
 - 
 
 ## Installation
-- Linux/macOS binaries: https://github.com/beardfaceguy/daimonos/releases
+- Linux binaries: https://github.com/beardfaceguy/daimonos/releases
 - Source build:
   - `cargo build --release`
   - `sudo cp target/release/daimonos /usr/local/bin/`

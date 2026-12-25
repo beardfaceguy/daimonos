@@ -9,6 +9,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [0.2.2] - 2026-12-24
 
+### Changed
+
+- Releases no longer include macOS binaries for now. 0.2.1 is the last release
+  that has them; for a newer version on macOS, build from source
+  (vikunja #1818).
+
 ### Fixed
 
 - With the `openrouter` provider, streamed replies now carry token counts from

@@ -162,15 +162,15 @@ What to highlight in the demo:
 
 ### Install
 
-**Pre-built binaries** (Linux and macOS):
+**Pre-built binaries** (Linux; macOS up to 0.2.1):
 
 ```bash
 # Linux x86_64
 curl -L https://github.com/beardfaceguy/daimonos/releases/latest/download/daimonos-x86_64-linux.tar.gz | tar xz
 sudo mv daimonos /usr/local/bin/
 
-# macOS Apple Silicon
-curl -L https://github.com/beardfaceguy/daimonos/releases/latest/download/daimonos-aarch64-macos.tar.gz | tar xz
+# macOS Apple Silicon (0.2.1 is the last release with macOS binaries)
+curl -L https://github.com/beardfaceguy/daimonos/releases/download/v0.2.1/daimonos-aarch64-macos.tar.gz | tar xz
 sudo mv daimonos /usr/local/bin/
 ```
 
@@ -436,7 +436,7 @@ prove out the same protocol design and structured I/O patterns:
 
 **Status: Production-ready.** Both roles are used daily for real development
 work — including developing Daimonos itself. Pre-built binaries available
-for Linux (x86_64, aarch64, musl) and macOS (Apple Silicon, Intel).
+for Linux (x86_64, aarch64, musl). On macOS, build from source.
 
 ### Phase 2: Minimal Linux distro
 
