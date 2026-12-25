@@ -109,15 +109,26 @@ pub async fn register_builtin_plugins(cfg: &Config, registry: &ToolRegistry, qui
     // Config-driven / generic-CLI plugins first (x07, user-declared tools).
     crate::config::register_tools(cfg, registry, quiet_stderr).await;
 
-    for (id, available, make) in builtin_cli_plugins() {
-        // ADR-021: automatic probes must not write into the caller's HOME.
-        let present = if cfg.state_authority.is_some() {
-            let program = if id == "git_read" { "git" } else { id };
-            executable_on_path(program, std::env::var_os("PATH").as_deref())
-        } else {
-            available()
-        };
-        if present {
+    // Each probe runs a program, and startup waits for all of them. Start them
+    // together, then register in table order (vikunja #1836).
+    let search_only = cfg.state_authority.is_some();
+    let probes: Vec<_> = builtin_cli_plugins()
+        .into_iter()
+        .map(|(id, available, make)| {
+            let probe = tokio::task::spawn_blocking(move || {
+                // ADR-021: automatic probes must not write into the caller's HOME.
+                if search_only {
+                    let program = if id == "git_read" { "git" } else { id };
+                    executable_on_path(program, std::env::var_os("PATH").as_deref())
+                } else {
+                    available()
+                }
+            });
+            (id, make, probe)
+        })
+        .collect();
+    for (id, make, probe) in probes {
+        if probe.await.unwrap_or(false) {
             registry.register(make(cfg)).await;
             if !quiet_stderr {
                 eprintln!("auto-registered {id} tool plugin");
