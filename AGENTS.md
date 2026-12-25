@@ -197,7 +197,9 @@ daimonos/
 │   ├── summary.md                 # Compaction summary prompt
 │   ├── kgl_hint.md                # KGL orientation nudge
 │   └── tool_descriptions.toml     # Top-level tool descriptions
-├── scripts/cursor-review.sh
+├── scripts/
+│   ├── cursor-review.sh
+│   └── install-native.sh          # Build for this CPU, install, re-pin Konzern (#1822)
 ├── benchmarks/                    # Token/runtime benchmark harness
 │   ├── bench-agent.sh, bench-cursor.sh   # per-runtime runners
 │   ├── analyze.py, summarize.py          # cross-run analysis + per-run table
