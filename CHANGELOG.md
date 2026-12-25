@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-24
+
 ### Added
 
 - The `background` tool has a `list` action. `poll` and `kill` need the pid that
