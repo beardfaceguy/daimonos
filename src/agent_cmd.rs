@@ -2652,16 +2652,27 @@ mod tests {
     // --- review round 1: the JSON document and post-loop failures ---
 
     /// A provider that makes the thought log fail during the model call. The
-    /// log is a FIFO. The provider closes its only reader, so the write of
-    /// the streamed thinking fails with EPIPE after the open succeeded.
+    /// log is a memfd. The provider seals it against writes, so the write of
+    /// the streamed thinking fails with EPERM after the open succeeded.
+    ///
+    /// The seal is a property of the file, not of a descriptor. Do not use a
+    /// FIFO whose only reader is closed here: a child that another test forks
+    /// holds a copy of the read end until its exec, and the write then
+    /// succeeds (vikunja #1815).
+    #[cfg(target_os = "linux")]
     struct ThoughtLogBreaker {
-        reader: Mutex<Option<std::fs::File>>,
+        log: std::fs::File,
     }
 
+    #[cfg(target_os = "linux")]
     #[async_trait]
     impl LlmProvider for ThoughtLogBreaker {
         async fn complete(&self, _: &Context, _: &CompleteOpts) -> LlmResponse {
-            drop(self.reader.lock().unwrap().take());
+            use std::os::fd::AsRawFd;
+            // SAFETY: `log` is an open descriptor for the whole call.
+            let sealed =
+                unsafe { libc::fcntl(self.log.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_WRITE) };
+            assert_eq!(sealed, 0, "{}", std::io::Error::last_os_error());
             let mut response = end_turn_with_text("answer");
             response
                 .content
@@ -2670,26 +2681,26 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn output_json_prints_the_document_before_a_thought_log_failure() {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::fd::{AsRawFd, FromRawFd};
         let workspace = tempfile::tempdir().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let fifo = dir.path().join("thoughts.fifo");
-        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
-        // A reader must exist, or the open for writing blocks.
-        let reader = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&fifo)
-            .unwrap();
-        let provider = ThoughtLogBreaker {
-            reader: Mutex::new(Some(reader)),
+        // SAFETY: the name is a valid C string for the call.
+        let fd = unsafe {
+            libc::memfd_create(
+                c"thoughts".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
         };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: `fd` is a new descriptor that nothing else owns.
+        let log = unsafe { std::fs::File::from_raw_fd(fd) };
+        // The run opens its own descriptor of the same file through this path.
+        let log_path = std::path::PathBuf::from(format!("/proc/self/fd/{}", log.as_raw_fd()));
+        let provider = ThoughtLogBreaker { log };
         let mut a = args("go");
-        a.thought_log = Some(fifo);
+        a.thought_log = Some(log_path);
         let mut out = Vec::new();
         let run = run_agent_with(
             &provider,
@@ -2708,7 +2719,10 @@ mod tests {
         let Err(error) = run else {
             panic!("a failed thought log must fail the run");
         };
-        assert!(error.to_string().contains("thought"), "{error}");
+        assert!(
+            error.to_string().contains("failed to write thought log"),
+            "{error}"
+        );
     }
 
     /// A writer that accepts `limit` bytes and then fails.
