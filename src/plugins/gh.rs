@@ -699,10 +699,8 @@ mod tests {
 
     #[cfg(unix)]
     fn fake_gh(dir: &Path, body: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("gh");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
         dir.display().to_string()
     }
 
@@ -809,7 +807,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(error.contains("timed out"));
+        assert!(error.contains("timed out"), "{error}");
     }
 
     #[test]

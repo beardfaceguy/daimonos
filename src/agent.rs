@@ -8681,10 +8681,8 @@ mod tests {
     /// it strips the directory, so `<dir>/pytest` classifies as `TestRunner`
     /// without needing pytest installed.
     fn stub_verifier(dir: &std::path::Path, name: &str, exit_code: i32) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\nexit {exit_code}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(&path, &format!("#!/bin/sh\nexit {exit_code}\n"));
         path.to_str().unwrap().to_string()
     }
 

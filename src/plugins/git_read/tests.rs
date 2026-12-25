@@ -144,16 +144,8 @@ async fn every_operation_ignores_malicious_config() {
     let f = Fixture::new();
     let sentinel = f.workspace.path().join("executed");
     let script = f.workspace.path().join("trap.sh");
-    fs::write(
-        &script,
-        format!("#!/bin/sh\nprintf bad > '{}'\n", sentinel.display()),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let trap = format!("#!/bin/sh\nprintf bad > '{}'\n", sentinel.display());
+    crate::test_support::write_executable(&script, &trap);
     git(
         &f.repo,
         &["config", "core.fsmonitor", script.to_str().unwrap()],
@@ -186,7 +178,7 @@ async fn every_operation_ignores_malicious_config() {
     let hooks = f.workspace.path().join("hooks");
     fs::create_dir(&hooks).unwrap();
     for hook in ["post-index-change", "post-checkout", "pre-auto-gc"] {
-        fs::copy(&script, hooks.join(hook)).unwrap();
+        crate::test_support::write_executable(&hooks.join(hook), &trap);
     }
     git(
         &f.repo,

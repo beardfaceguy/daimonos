@@ -423,10 +423,8 @@ mod tests {
 
     #[cfg(unix)]
     fn fake_docker(dir: &Path, body: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("docker");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
         dir.display().to_string()
     }
 
@@ -473,7 +471,7 @@ mod tests {
             .run_command_with_config("ps", dir.path(), &env, None, None, &cfg)
             .await
             .unwrap_err();
-        assert!(error.contains("output exceeded"));
+        assert!(error.contains("output exceeded"), "{error}");
     }
 
     #[test]

@@ -1466,8 +1466,8 @@ mod tests {
 
     // --- cfg wiring (vikunja #958) ---
 
-    // Unix-only: relies on a shebang script + executable mode bit
-    // (`PermissionsExt`) to prove PATH resolution through `cfg.process.extra_path`.
+    // Unix-only: relies on a shebang script + executable mode bit to prove
+    // PATH resolution through `cfg.process.extra_path`.
     #[cfg(unix)]
     #[tokio::test]
     async fn run_agent_uses_provided_cfg_for_tool_session() {
@@ -1478,9 +1478,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bin_dir = tempfile::tempdir().unwrap();
         let probe = bin_dir.path().join("cfg_probe_958");
-        std::fs::write(&probe, "#!/bin/sh\necho cfg-wired\n").unwrap();
-        std::fs::set_permissions(&probe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        crate::test_support::write_executable(&probe, "#!/bin/sh\necho cfg-wired\n");
 
         let mut cfg = Config::default();
         cfg.process.extra_path = vec![bin_dir.path().to_string_lossy().to_string()];
