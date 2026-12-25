@@ -106,6 +106,18 @@ tested against:
 cargo install --path . --force --locked
 ```
 
+To build for this machine's own CPU and install to `/usr/local/bin` in one step:
+
+```bash
+scripts/install-native.sh
+```
+
+It builds with `target-cpu=native`, full link-time optimization and one codegen
+unit, so the build is slower and the binary may crash on another CPU. If a
+Konzern checkout with a `konzern.toml` sits beside this repository, it also
+replaces the binary Konzern runs and updates its pinned checksum. See
+`scripts/install-native.sh --help` for the settings.
+
 You should see:
 
 ```
