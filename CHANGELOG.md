@@ -7,6 +7,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- Daimonos starts faster: about 90 ms instead of 210 ms on a laptop with all
+  supported tools installed. It now checks which tools are installed at the
+  same time instead of one after another. The same tools are offered as before.
+  A machine with no spare CPU gains little (vikunja #1836).
+
 ## [0.2.3] - 2026-12-24
 
 ### Added
