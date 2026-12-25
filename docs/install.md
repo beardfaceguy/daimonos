@@ -61,15 +61,16 @@ curl -L https://github.com/beardfaceguy/daimonos/releases/latest/download/daimon
 sudo mv daimonos /usr/local/bin/
 ```
 
-**macOS:**
+**macOS** (0.2.1 is the last release with macOS binaries; for a newer version,
+build from source):
 
 ```bash
 # Apple Silicon (M1/M2/M3/M4)
-curl -L https://github.com/beardfaceguy/daimonos/releases/latest/download/daimonos-aarch64-macos.tar.gz | tar xz
+curl -L https://github.com/beardfaceguy/daimonos/releases/download/v0.2.1/daimonos-aarch64-macos.tar.gz | tar xz
 sudo mv daimonos /usr/local/bin/
 
 # Intel Mac
-curl -L https://github.com/beardfaceguy/daimonos/releases/latest/download/daimonos-x86_64-macos.tar.gz | tar xz
+curl -L https://github.com/beardfaceguy/daimonos/releases/download/v0.2.1/daimonos-x86_64-macos.tar.gz | tar xz
 sudo mv daimonos /usr/local/bin/
 ```
 

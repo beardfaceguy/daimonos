@@ -21,16 +21,6 @@
     },
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/beardfaceguy/daimonos/releases/download/VERSION_PLACEHOLDER/daimonos-aarch64-macos.mcpb",
-      "transport": { "type": "stdio" }
-    },
-    {
-      "registryType": "mcpb",
-      "identifier": "https://github.com/beardfaceguy/daimonos/releases/download/VERSION_PLACEHOLDER/daimonos-x86_64-macos.mcpb",
-      "transport": { "type": "stdio" }
-    },
-    {
-      "registryType": "mcpb",
       "identifier": "https://github.com/beardfaceguy/daimonos/releases/download/VERSION_PLACEHOLDER/daimonos-x86_64-linux-musl.mcpb",
       "transport": { "type": "stdio" }
     }

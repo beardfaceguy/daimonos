@@ -569,7 +569,7 @@ CI releases on a merge to `master` that changes the version (Vikunja #1622).
   and `tests/test_release_version.py` runs that check on each PR.
 - **A PR that keeps the version releases nothing.** Its changes ship with the
   next version change. Put their changelog entries under `## [Unreleased]`.
-- **`release.yml`** builds five targets, tests the binary, creates the GitHub
+- **`release.yml`** builds three Linux targets, tests the binary, creates the GitHub
   Release, and publishes to the MCP Registry.
 - **If the release run fails,** the tag exists without a release, and later
   merges do not try again. The job `Release on merge` fails when the release
