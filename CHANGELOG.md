@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-24
+
 ### Fixed
 
 - With the `openrouter` provider, streamed replies now carry token counts from
