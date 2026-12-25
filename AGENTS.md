@@ -39,8 +39,8 @@ cargo, docker, snapshots, and workspace introspection.
 >
 > Confinement is opt-in: `--confine-paths` restricts filesystem access to a
 > fixed root and `--confine-root <PATH>` sets it (passing a root also enables
-> confinement), while `--read-only` prohibits every workspace mutation. All are
-> global flags, default off — see
+> confinement), while `--workspace-read-only` prohibits every workspace
+> mutation. All are global flags, default off — see
 > [ADR-022](docs/adr/022-shared-filesystem-authority.md). Do not assume any of
 > them is in effect.
 
@@ -531,7 +531,7 @@ and `send_raw()` methods.
 ```bash
 # --- MCP mode (stdio, for editor integration) ---
 # mcp.json entry:
-# { "daimonos": { "command": "/path/to/daimonos", "args": ["mcp", "-w", "/path/to/workspace"] } }
+# { "daimonos": { "command": "/path/to/daimonos", "args": ["-w", "/path/to/workspace", "mcp"] } }
 
 # --- Daemon mode (direct opcode protocol) ---
 ./target/release/daimonos --workspace /path/to/workspace --debug daemon
