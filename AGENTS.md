@@ -280,6 +280,7 @@ daimonos/
     ├── tool_runner.rs             # ToolPlugin trait, registry, repair loop
     ├── script.rs                  # Starlark interpreter: execute_script + tool bindings
     ├── config.rs                  # TOML config loading, tool registration
+    ├── test_support.rs            # Helpers shared by unit tests (test builds only)
     ├── prompts.rs                 # Externalized model-facing prompts + overrides
     ├── paths.rs                   # Shared process-level path resolution
     ├── verbosity.rs               # Per-session output verbosity level
@@ -495,6 +496,11 @@ protocol parsing, session state, file operations, exec lifecycle, trigram
 indexing, and config loading, plus the agent harness: the agent loop, ACP
 engine, providers, compaction, safety gates, and the MCP bridge. All filesystem
 tests use `tempfile` crates for isolation.
+
+A test that writes a script and then runs it must use
+`test_support::write_executable`, not `std::fs::write`. With `std::fs::write`, a
+child that another test forks at that moment makes the run fail with "Text file
+busy" (#1817).
 
 ```bash
 cargo test
