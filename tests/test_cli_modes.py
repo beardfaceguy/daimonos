@@ -582,11 +582,30 @@ def test_session_daemon_recovers_socket_after_sigkill(daimonos_binary, tmp_path)
     assert not instance_path.exists()
 
 
+def build_inputs(root):
+    """The paths that `build.rs` checks for uncommitted changes."""
+    listed = re.search(r"const INPUTS: .*?= \[(.*?)\];", (root / "build.rs").read_text(), re.S)
+    return re.findall(r'"([^"]+)"', listed.group(1))
+
+
+def expected_source_commit(root):
+    """What `build.rs` embeds for a build of this checkout (vikunja #1764)."""
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=root, text=True, capture_output=True, timeout=30)
+
+    head = git("rev-parse", "HEAD")
+    if head.returncode != 0:
+        return "unknown"
+    dirty = git("status", "--porcelain", "--", *build_inputs(root)).stdout.strip()
+    return head.stdout.strip() + ("-dirty" if dirty else "")
+
+
 def test_version_reports_build_identity_without_starting_services(daimonos_binary, tmp_path):
     import re
     import tomllib
 
-    embedded = os.environ.get("DAIMONOS_SOURCE_COMMIT", "unknown")
+    root = Path(__file__).resolve().parents[1]
+    embedded = os.environ.get("DAIMONOS_SOURCE_COMMIT") or expected_source_commit(root)
     override = "1" * 40 if embedded != "1" * 40 else "2" * 40
     package = tomllib.loads((Path(__file__).resolve().parents[1] / "Cargo.toml").read_text())["package"]["version"]
     run = subprocess.run([daimonos_binary, "--version"], cwd=tmp_path,
