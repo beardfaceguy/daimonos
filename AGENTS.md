@@ -519,6 +519,9 @@ pip install -r tests/requirements.txt
 
 # Run
 python3 -m pytest tests/ -v
+
+# Faster: four test files at a time, as CI does
+python3 -m pytest tests/ -n 4 --dist loadfile
 ```
 
 The `daimonos` pytest fixture (`tests/conftest.py`) builds the binary once per
