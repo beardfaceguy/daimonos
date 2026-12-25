@@ -453,6 +453,9 @@ pub struct ProcessConfig {
     /// Maximum background processes owned by one session. Running and
     /// stopping processes both count until they have fully settled.
     pub max_background_processes: usize,
+    /// Maximum characters kept of one background job's command and arguments.
+    /// They identify the job in a listing; the job itself always gets them all.
+    pub background_command_max_chars: usize,
     /// Grace period between SIGTERM and SIGKILL for managed processes.
     pub termination_grace_ms: u64,
     /// Maximum bytes retained in memory per stdout/stderr stream while a
@@ -1434,6 +1437,11 @@ impl ProcessConfig {
         if self.max_background_processes == 0 {
             return Err("process.max_background_processes must be greater than zero".to_string());
         }
+        if self.background_command_max_chars == 0 {
+            return Err(
+                "process.background_command_max_chars must be greater than zero".to_string(),
+            );
+        }
         if self.output_memory_bytes == 0 {
             return Err("process.output_memory_bytes must be greater than zero".to_string());
         }
@@ -2104,6 +2112,7 @@ impl Default for ProcessConfig {
             max_script_subcalls: 32,
             max_script_subcall_batch: 16,
             max_background_processes: 16,
+            background_command_max_chars: 500,
             termination_grace_ms: 2_000,
             output_memory_bytes: 1024 * 1024,
             artifact_max_bytes: 100 * 1024 * 1024,
@@ -2758,6 +2767,7 @@ mod tests {
         assert_eq!(cfg.process.exec_output_max_chars, 100_000);
         assert_eq!(cfg.process.exec_stream_chunk_bytes, 8_192);
         assert_eq!(cfg.process.max_background_processes, 16);
+        assert_eq!(cfg.process.background_command_max_chars, 500);
         assert_eq!(cfg.process.termination_grace_ms, 2_000);
         assert_eq!(cfg.process.output_memory_bytes, 1024 * 1024);
         assert_eq!(cfg.process.artifact_max_bytes, 100 * 1024 * 1024);
@@ -2807,6 +2817,7 @@ mod tests {
         assert_eq!(cfg.process.exec_stream_chunk_bytes, 8_192);
         assert_eq!(cfg.process.poll_tail_lines, 20);
         assert_eq!(cfg.process.max_background_processes, 16);
+        assert_eq!(cfg.process.background_command_max_chars, 500);
         assert_eq!(cfg.process.termination_grace_ms, 2_000);
         assert_eq!(cfg.process.output_memory_bytes, 1_048_576);
         assert_eq!(cfg.process.artifact_max_bytes, 104_857_600);
@@ -2856,6 +2867,15 @@ mod tests {
                 .expect_err("unsafe index limit must be rejected")
                 .contains(field));
         }
+    }
+
+    #[test]
+    fn process_rejects_a_zero_background_command_limit() {
+        let mut cfg = Config::default();
+        assert!(cfg.process.validate().is_ok());
+        cfg.process.background_command_max_chars = 0;
+        let error = cfg.process.validate().unwrap_err();
+        assert!(error.contains("background_command_max_chars"), "{error}");
     }
 
     #[test]

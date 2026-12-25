@@ -294,7 +294,7 @@ daimonos/
     │   ├── mod.rs                 # Opcode dispatcher; also handles find(7),
     │   │                          #   env_set(16), env_get(17), session(18)
     │   ├── file_ops.rs            # 0-6: read, write, patch, ls, stat, glob, grep
-    │   ├── exec_ops.rs            # 8-11: exec, bg, poll, kill
+    │   ├── exec_ops.rs            # 8-11, 28: exec, bg, poll, kill, bg_list
     │   ├── exec_filter.rs         # Semantic exec output filters (test, build, install, lint)
     │   ├── snap_ops.rs            # 12-13, 25-26: snap, restore, snap_list, snap_delete
     │   ├── diff_ops.rs            # 14: diff (in-process structured diffing)

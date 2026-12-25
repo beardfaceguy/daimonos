@@ -107,6 +107,9 @@ max_script_subcall_batch = 16
 # Maximum background processes owned by one session. Running and stopping
 # processes both count until teardown has fully settled.
 max_background_processes = 16
+# Maximum characters kept of one background job's command and arguments. They
+# identify the job in a `background` list; the job itself always gets them all.
+background_command_max_chars = 500
 # Grace period between SIGTERM and SIGKILL for managed processes.
 termination_grace_ms = 2_000
 # Maximum bytes retained in memory for each stdout/stderr stream while running.
