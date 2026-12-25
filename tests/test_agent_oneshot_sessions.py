@@ -78,7 +78,14 @@ class FakeProvider:
                 if body.get("stream"):
                     chunk = {"choices": [{"index": 0, "delta": reply["message"],
                                           "finish_reason": reply["finish_reason"]}], "usage": usage}
-                    payload = ("data: " + json.dumps(chunk) + "\n\ndata: [DONE]\n\n").encode()
+                    chunks = [chunk]
+                    if reply.get("usage_on_request"):
+                        # The OpenAI rule: usage comes only when requested, in
+                        # one last chunk that has no choices.
+                        chunk["usage"] = None
+                        if (body.get("stream_options") or {}).get("include_usage"):
+                            chunks.append({"choices": [], "usage": usage})
+                    payload = ("".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n").encode()
                     self._send(200, "text/event-stream", payload)
                 else:
                     document = {"choices": [{"index": 0, "message": reply["message"],
@@ -185,6 +192,26 @@ def test_output_json_is_the_only_stdout_content_when_a_tool_child_prints(daimono
     assert doc["usage"]["input_tokens"] == 21
     assert doc["usage"]["output_tokens"] == 10
     assert doc["usage"]["cache_read_tokens"] == 100
+
+
+def test_output_json_has_token_counts_from_a_gateway_that_streams_usage_on_request(
+        daimonos_binary, tmp_path, fake_provider):
+    """vikunja #1814: without the request field, every count in the document is null."""
+    reply = text_reply("finished", usage={
+        "prompt_tokens": 120, "completion_tokens": 9,
+        "prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 5}})
+    reply["usage_on_request"] = True
+    provider = fake_provider([reply])
+    done = Harness(daimonos_binary, tmp_path, provider.port).agent("--output", "json", "go")
+    assert done.returncode == 0, done.stderr
+
+    assert provider.requests[0]["stream"] is True
+    doc = only_json_document(done.stdout)
+    assert doc["final_text"] == "finished"
+    assert doc["usage"]["input_tokens"] == 15
+    assert doc["usage"]["output_tokens"] == 9
+    assert doc["usage"]["cache_read_tokens"] == 100
+    assert doc["usage"]["cache_write_tokens"] == 5
 
 
 def test_output_json_reports_a_provider_error_and_exits_non_zero(daimonos_binary, tmp_path, fake_provider):

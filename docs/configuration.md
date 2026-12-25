@@ -316,6 +316,13 @@ APIs are usually rooted at a path ending in `/v1`, because the adapter appends
 `/chat/completions` and `/models` to it. The `anthropic` adapter instead appends
 `/v1/messages` itself, so its base URL must not already end in `/v1`.
 
+Every streaming request through `openrouter` carries
+`stream_options: {"include_usage": true}`, because some gateways report token
+counts for a stream only on request. OpenRouter ignores the field and always
+reports them. There is no setting to turn it off, so the endpoint must accept
+this field. If a gateway still reports no counts, the `--output json` document
+has `null` for them, not `0`.
+
 ### Controlled model transport (`--model-profile`)
 
 `daimonos agent --model-profile <PATH>` is an opt-in, profile-scoped request
