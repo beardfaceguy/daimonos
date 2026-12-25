@@ -7,6 +7,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- The `background` tool has a `list` action. `poll` and `kill` need the pid that
+  `start` returned, so an agent that lost it, for example to context compaction,
+  could not reach its own running job. `list` returns each job of the session
+  with its pid, command, arguments and state: running, or the exit code or
+  signal that ended it. It changes nothing: `poll` still collects the result.
+  The new setting `process.background_command_max_chars` (default 500) limits
+  the command text kept for each job (vikunja #1752).
+
 ## [0.2.2] - 2026-12-24
 
 ### Changed

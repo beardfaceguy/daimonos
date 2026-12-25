@@ -150,6 +150,12 @@ pub fn schema(op: &Op) -> Response {
         op_schema(24, "tool_list", "List registered tools", &[]),
         op_schema(25, "snap_list", "List all workspace snapshots", &[]),
         op_schema(
+            28,
+            "bg_list",
+            "List this session's background jobs without changing them",
+            &[],
+        ),
+        op_schema(
             26,
             "snap_delete",
             "Delete a workspace snapshot",

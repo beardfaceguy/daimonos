@@ -774,6 +774,7 @@ mod tests {
             (op::BG, OpaqueEffect),
             (op::POLL, OpaqueEffect),
             (op::KILL, OpaqueEffect),
+            (op::BG_LIST, OpaqueEffect),
             (op::SNAP, WorkspaceMutation),
             (op::RESTORE, WorkspaceMutation),
             (op::SNAP_LIST, Internal),

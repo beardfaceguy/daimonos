@@ -272,6 +272,8 @@ pub mod op {
     pub const BG: u8 = 9;
     pub const POLL: u8 = 10;
     pub const KILL: u8 = 11;
+    /// List the background jobs of this session (vikunja #1752).
+    pub const BG_LIST: u8 = 28;
     pub const SNAP: u8 = 12;
     pub const RESTORE: u8 = 13;
     pub const SNAP_LIST: u8 = 25;

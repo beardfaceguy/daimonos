@@ -632,6 +632,7 @@ default_find_max = 20
 | `exec_stream_chunk_bytes` | `8192` (8 KB) | Read size for live foreground-exec updates sent to ACP clients |
 | `extra_path` | *(none)* | Additional directories to prepend to `PATH` for exec/bg commands |
 | `max_background_processes` | `16` | Maximum running or stopping background processes owned by one session |
+| `background_command_max_chars` | `500` | Maximum characters kept of one background job's command and arguments, which identify it in a `background` list. The job itself always gets them all |
 | `termination_grace_ms` | `2000` | Grace between TERM and KILL for an owned process group |
 | `output_memory_bytes` | `1048576` (1 MiB) | Maximum bytes retained in memory per stdout/stderr stream while reading |
 | `artifact_max_bytes` | `104857600` (100 MiB) | Maximum bytes retained in one private background-output artifact |
