@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex as StdMutex;
 
 use async_trait::async_trait;
@@ -17,6 +18,9 @@ pub struct OpenRouterProvider {
     base_url: String,
     client: reqwest::Client,
     prompt_cache: bool,
+    /// Set once the user was told that a model gets no cache marker, so a tool
+    /// loop reports it one time and not on each request.
+    unmarked_model_reported: AtomicBool,
     request_trace: super::request_trace::RequestTrace,
     /// Bounded HTTP/SSE deadlines (#1107).
     timeouts: super::ProviderTimeouts,
@@ -43,6 +47,7 @@ impl OpenRouterProvider {
             base_url,
             client,
             prompt_cache: false,
+            unmarked_model_reported: AtomicBool::new(false),
             request_trace: super::request_trace::RequestTrace::from_env(),
             timeouts,
             catalog: StdMutex::new(HashMap::new()),
@@ -88,8 +93,12 @@ impl OpenRouterProvider {
 
     fn request_body(&self, ctx: &Context, opts: &CompleteOpts, stream: bool) -> Value {
         let mut messages = messages_to_wire(ctx.system.as_deref(), &ctx.messages);
-        if self.prompt_cache && supports_explicit_prompt_cache(&opts.model) {
-            apply_prompt_cache(&mut messages);
+        if self.prompt_cache {
+            if supports_explicit_prompt_cache(&opts.model) {
+                apply_prompt_cache(&mut messages);
+            } else {
+                self.report_unmarked_model(&opts.model);
+            }
         }
         let tools = tools_to_wire(&ctx.tools);
 
@@ -121,6 +130,22 @@ impl OpenRouterProvider {
             body["tools"] = json!(tools);
         }
         body
+    }
+
+    /// Tell the user, once per adapter, that caching is on but this model gets
+    /// no marker (vikunja #1813). Some upstreams cache without a marker, so
+    /// this does not claim that nothing is cached.
+    fn report_unmarked_model(&self, model: &str) {
+        if self.unmarked_model_reported.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        tracing::warn!(
+            target: "daimonos::providers::openrouter",
+            event = "prompt_cache_model_not_marked",
+            model,
+            "DAIMONOS_AGENT_PROMPT_CACHE is on, but no cache marker is sent for this model; \
+             only Claude models are marked. The provider may still cache automatically."
+        );
     }
 
     pub fn with_prompt_cache(mut self, enabled: bool) -> Self {
@@ -593,9 +618,13 @@ fn apply_prompt_cache(messages: &mut [Value]) {
 }
 
 fn supports_explicit_prompt_cache(model: &str) -> bool {
-    // Conservative initial scope: this wire extension is documented for
-    // Anthropic-compatible requests. Widen only with provider-backed tests.
-    model.starts_with("anthropic/")
+    // Match the model, not the vendor prefix: `anthropic/` is OpenRouter's
+    // naming, and other gateways serve `claude-sonnet-5.6` or
+    // `some-gateway/claude-sonnet-5.6` (vikunja #1813). Not every model is
+    // marked, because a strict OpenAI-compatible server can reject the unknown
+    // field. Widen to other families only with provider-backed tests.
+    let name = model.rsplit('/').next().unwrap_or(model);
+    name.starts_with("claude-") || model.starts_with("anthropic/")
 }
 
 // --- WP07 controlled Chat Completions wire (ADR-025, FR-04 requirements 1-13) ---
@@ -1239,6 +1268,79 @@ mod tests {
         assert_eq!(response.stop_reason, StopReason::EndTurn);
         let request = captured.await.unwrap();
         assert!(!request.contains("\"cache_control\""));
+    }
+
+    /// vikunja #1813: gateways other than OpenRouter do not use its
+    /// `anthropic/` prefix. Returns the raw HTTP request that was sent.
+    async fn cached_request_for(model: &str, streaming: bool) -> String {
+        let usage = json!({"prompt_tokens": 10, "completion_tokens": 2});
+        let (content_type, reply) = if streaming {
+            let terminal = json!({
+                "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": usage
+            });
+            (
+                "text/event-stream",
+                format!("data: {terminal}\n\ndata: [DONE]\n\n"),
+            )
+        } else {
+            let response = json!({
+                "choices": [{
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }],
+                "usage": usage
+            });
+            ("application/json", response.to_string())
+        };
+        let (base_url, captured) = mock_http_server("200 OK", content_type, reply).await;
+        let provider = OpenRouterProvider::new("key".into(), base_url)
+            .unwrap()
+            .with_prompt_cache(true);
+        let ctx = Context {
+            messages: vec![Message::user("inspect")],
+            system: Some("system".into()),
+            tools: vec![],
+            stable_prefix_len: 0,
+        };
+        let options = CompleteOpts {
+            model: model.into(),
+            ..CompleteOpts::default()
+        };
+        let response = if streaming {
+            provider.stream(&ctx, &options, &mut |_| {}).await
+        } else {
+            provider.complete(&ctx, &options).await
+        };
+        assert_eq!(response.stop_reason, StopReason::EndTurn);
+        captured.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn prompt_cache_marks_claude_models_under_any_gateway_name() {
+        for model in [
+            "anthropic/claude-opus-4.8",
+            "claude-sonnet-5.6",
+            "anthropic/claude-sonnet-5-6",
+            "some-gateway/claude-sonnet-5.6",
+        ] {
+            for streaming in [false, true] {
+                let request = cached_request_for(model, streaming).await;
+                assert_eq!(
+                    request.matches("\"cache_control\"").count(),
+                    1,
+                    "{model}, streaming: {streaming}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn prompt_cache_ignores_claude_outside_the_model_name() {
+        for model in ["claude-gateway/gpt-5", "vendor/not-claude-5", "claudette"] {
+            let request = cached_request_for(model, false).await;
+            assert!(!request.contains("\"cache_control\""), "{model}");
+        }
     }
 
     #[test]

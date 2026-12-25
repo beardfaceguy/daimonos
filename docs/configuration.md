@@ -309,7 +309,10 @@ gateway's model IDs are never in it, and `DAIMONOS_AGENT_COMPACTION=on` then
 fails at startup unless you set `DAIMONOS_AGENT_CONTEXT_WINDOW` by hand. With
 `openrouter` the window comes from the gateway's own catalogue and needs no
 manual value. Prompt caching via `DAIMONOS_AGENT_PROMPT_CACHE` also applies to
-Anthropic models through `openrouter`.
+Claude models through `openrouter`, under the gateway's own names too: the model
+is recognised with or without a vendor prefix, as in `claude-sonnet-5.6` or
+`some-gateway/claude-sonnet-5.6`. The gateway must accept `cache_control` on
+content blocks, and a marker does not guarantee a cache hit.
 
 Set `DAIMONOS_AGENT_BASE_URL` to the prefix the dialect expects. OpenAI-compatible
 APIs are usually rooted at a path ending in `/v1`, because the adapter appends
@@ -527,10 +530,15 @@ explicit ephemeral cache breakpoint:
 - Anthropic marks the final tool definition, caching the stable tool-schema
   prefix.
 - OpenRouter marks the final cacheable content block in the latest conversation
-  message for `anthropic/*` models. The explicit marker keeps OpenRouter's
-  normal upstream routing; Daimonos does not use the top-level cache option that
-  restricts routing to direct Anthropic. Other OpenRouter model families are
-  left unchanged.
+  message for Claude models: the part of the model ID after the last `/` starts
+  with `claude-`, or the ID starts with `anthropic/`. This covers other gateways
+  reached through `DAIMONOS_AGENT_BASE_URL`, whatever vendor prefix they use.
+  The explicit marker keeps OpenRouter's normal upstream routing; Daimonos does
+  not use the top-level cache option that restricts routing to direct Anthropic.
+  Other model families are left unchanged. For those, Daimonos logs one warning
+  per run (`prompt_cache_model_not_marked`, on stderr by default), because the
+  setting then has no effect on the request. The provider may still cache
+  automatically.
 - Native OpenAI ignores this setting because its prefix caching is automatic.
 
 The first request can pay a cache-write premium. Repeated requests with the

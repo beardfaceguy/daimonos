@@ -21,6 +21,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   recognised, so `DAIMONOS_AGENT_AUTO_CONTINUE` never applied to it either
   (vikunja #1809).
 
+- With the `openrouter` provider, `DAIMONOS_AGENT_PROMPT_CACHE=on` now applies to
+  Claude models under any gateway's name, such as `claude-sonnet-5.6`. The cache
+  marker was sent only for IDs that start with OpenRouter's `anthropic/` prefix,
+  so other gateways got no marker and no caching, without a message. When
+  caching is on and the selected model gets no marker, one warning per run now
+  says so (vikunja #1813).
+
 ## [0.2.1] - 2026-12-15
 
 <!-- Corrected 2026-12-16: the two vikunja #1612 entries were originally
