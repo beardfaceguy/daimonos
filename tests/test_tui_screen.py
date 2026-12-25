@@ -142,3 +142,16 @@ def test_close_ends_the_program_and_releases_the_terminal(run_tui):
 def test_the_program_sees_the_modelled_terminal_size(run_tui):
     tui = run_tui("import os, time; print(*os.get_terminal_size(), end='\\x1b[?25h', flush=True); time.sleep(30)")
     tui.wait_for("100 32")
+
+
+def test_a_program_sees_the_modelled_terminal_as_its_own(tmp_path):
+    # Crossterm reads the size from /dev/tty, not from stdout. Without its own
+    # controlling terminal, a program gets the size of the terminal that pytest
+    # was started from, and draws outside the model (vikunja #1859).
+    program = "import os; rows = os.get_terminal_size(os.open('/dev/tty', os.O_RDWR)); " \
+        "print(f'{rows.lines}x{rows.columns}\\x1b[?25h', end='', flush=True); input()"
+    tui = Tui([sys.executable, "-c", program], dict(os.environ), rows=7, columns=43)
+    try:
+        tui.wait_for("7x43")
+    finally:
+        tui.close()

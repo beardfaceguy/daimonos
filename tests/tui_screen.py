@@ -10,6 +10,7 @@ could move or change text fails the test: add it here, do not ignore it.
 """
 
 import codecs
+import fcntl
 import os
 import pty
 import re
@@ -112,8 +113,12 @@ class Tui:
         self.master, slave = pty.openpty()
         try:
             termios.tcsetwinsize(slave, (rows, columns))
+            # Crossterm reads the size from /dev/tty. The program needs this
+            # terminal as its controlling terminal, or it gets the size of the
+            # one that pytest was started from (vikunja #1859).
             self.process = subprocess.Popen(command, env=env, stdin=slave, stdout=slave,
-                                            stderr=subprocess.PIPE)
+                                            stderr=subprocess.PIPE, start_new_session=True,
+                                            preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
         except BaseException:
             os.close(self.master)
             raise
