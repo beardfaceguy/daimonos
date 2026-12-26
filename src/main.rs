@@ -67,6 +67,8 @@ mod skills;
 mod snapshot;
 mod state_root;
 mod structured_output;
+#[cfg(test)]
+mod test_support;
 mod tool_budget;
 mod tool_contract;
 mod tool_descriptions;

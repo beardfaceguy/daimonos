@@ -109,6 +109,7 @@ async fn dispatch_op(
         }
         protocol::op::POLL => exec_ops::poll(session, &op).await,
         protocol::op::KILL => exec_ops::kill(session, &op).await,
+        protocol::op::BG_LIST => exec_ops::bg_list(session),
         protocol::op::SNAP => snap_ops::snap(session, &op).await,
         protocol::op::RESTORE => snap_ops::restore(session, &op).await,
         protocol::op::DIFF => diff_ops::diff(session, &op).await,

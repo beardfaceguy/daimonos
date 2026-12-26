@@ -102,6 +102,8 @@ The field `usage.thinking_bytes` is the count of thinking bytes that the provide
 
 Every other `usage` count is **nullable**, and a reader must distinguish the two cases. `null` means the provider reported no count for that field; a number, `0` included, means it reported one. Reporting an absent count as `0` was a defect (vikunja #1734): a gateway that intermittently omits its usage frame then reads as a model that produced nothing, and since [ADR-041](041-usage-is-reported-in-tokens-not-cost.md) made tokens the only unit of judgement, there is no longer a cost figure to contradict a fabricated zero. Nullability differs by dialect as well as by call — the native OpenAI Responses API has no cache-write field at all, so `cache_write_tokens` is structurally null there.
 
+**Correction (2026-12-25, vikunja #1870).** A run has more than one reply, and the total was given as a number when only some of them reported the count. A partial sum makes a run look cheaper than it was, so a count is now null when any reply that should have reported it did not. A failed request counts as such a reply unless the provider clearly did no work for it. `reasoning_output_tokens` keeps the sum of what was reported, because it is a detail of `output_tokens`. No field was added, removed or renamed, so `schema_version` stays 1. The rules are in [runtime modes](../runtime-modes.md).
+
 ## Alternatives
 
 - **The caller reads `agent_runs`:** no change in Daimonos, but it couples the caller to an internal schema.

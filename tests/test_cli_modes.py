@@ -3,12 +3,15 @@ import json
 import pytest
 import os
 import pty
+import re
 import select
 import signal
 import socket
 import subprocess
 import time
 from pathlib import Path
+
+from tui_screen import Tui
 
 
 def test_normalized_mcp_subcommand_performs_handshake(daimonos_binary, tmp_path):
@@ -304,9 +307,12 @@ def test_concurrent_interactive_ttys_share_bootstrapped_daemon_and_detach(
     assert not instance_path.exists()
 
 
+# The status row when no turn runs and the session is saved. The daemon refuses
+# a compaction preview before that, and the TUI refuses a prompt.
+TUI_SETTLED = re.compile(r"^ idle · (?!unsaved|saving|save degraded|persistence ).*· session ")
+
+
 def test_interactive_context_panel_reads_last_request_without_calling_provider(daimonos_binary, tmp_path):
-    import re
-    import termios
     from test_agent_oneshot_sessions import FakeProvider, Harness, text_reply
     from test_agent_env_precedence import stop_session_daemons
 
@@ -314,54 +320,24 @@ def test_interactive_context_panel_reads_last_request_without_calling_provider(d
     harness = Harness(daimonos_binary, tmp_path, provider.port)
     sock = tmp_path / "panel.sock"
     harness.config.write_text(f'[session]\nsocket_path="{sock}"\n[analytics]\nenabled=false\n')
-    master, slave = pty.openpty()
-    termios.tcsetwinsize(slave, (32, 100))
-    proc = subprocess.Popen(harness.command("--interactive", "--no-color"), env=harness.environment(),
-                            stdin=slave, stdout=slave, stderr=subprocess.PIPE)
-    os.close(slave)
-
-    def wait_for(text):
-        data = b""
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            assert proc.poll() is None, proc.stderr.read()
-            if not select.select([master], [], [], 0.1)[0]:
-                continue
-            chunk = os.read(master, 65536)
-            if b"\x1b[6n" in chunk:
-                os.write(master, b"\x1b[1;1R")
-            data += chunk
-            # Ratatui can move the cursor over spaces rather than write them.
-            visible = re.sub(rb"\x1b\[[?0-9;:]*[a-zA-Z]", b"", data).replace(b" ", b"")
-            if text.replace(b" ", b"") in visible:
-                return
-        raise AssertionError(f"TUI did not display {text!r}: {data[-1000:]!r}")
-
+    tui = Tui(harness.command("--interactive", "--no-color"), harness.environment())
     try:
-        wait_for(b"session")
-        os.write(master, b"/context\r")
-        wait_for(b"Prompt preview")
+        tui.wait_for(TUI_SETTLED)
+        tui.press("/context\r", "Prompt preview")
         assert not provider.requests
-        os.write(master, b"qhello\r")
-        wait_for(b"panel-check-complete")
-        os.write(master, b"/context\r")
-        wait_for(b"321 prompt tokens (provider)")
-        os.write(master, b"q/quit\r")
-        assert proc.wait(timeout=5) == 0
+        tui.press("qhello\r", "panel-check-complete", TUI_SETTLED)
+        tui.press("/context\r", "321 prompt tokens (provider)")
+        tui.send("q/quit\r")
+        assert tui.process.wait(timeout=5) == 0
         assert len(provider.requests) == 1
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5)
-        os.close(master)
+        tui.close()
         stop_session_daemons(sock)
         provider.close()
 
 
 @pytest.mark.parametrize("apply", [False, True], ids=["discard", "apply"])
 def test_manual_compaction_preview_discard_or_apply_next_request(daimonos_binary, tmp_path, apply):
-    import re
-    import termios
     from test_agent_oneshot_sessions import FakeProvider, Harness, text_reply
     from test_agent_env_precedence import stop_session_daemons
 
@@ -392,32 +368,12 @@ def test_manual_compaction_preview_discard_or_apply_next_request(daimonos_binary
         raise AssertionError(f"no {kind} frame")
     instructions = harness.workspace / "agent-instructions.md"
     instructions.write_text("original launch rules")
-    master, slave = pty.openpty()
-    termios.tcsetwinsize(slave, (32, 100))
-    proc = subprocess.Popen(harness.command("--interactive", "--no-color"), env=harness.environment(),
-                            stdin=slave, stdout=slave, stderr=subprocess.PIPE)
-    os.close(slave)
-
-    def wait_for(marker):
-        deadline = time.monotonic() + 10
-        output = b""
-        while time.monotonic() < deadline:
-            assert proc.poll() is None, proc.stderr.read()
-            if not select.select([master], [], [], 0.1)[0]:
-                continue
-            chunk = os.read(master, 65536)
-            if b"\x1b[6n" in chunk:
-                os.write(master, b"\x1b[1;1R")
-            output += chunk
-            if marker in re.sub(rb"\x1b\[[?0-9;:]*[a-zA-Z]", b"", output):
-                return
-        raise AssertionError(f"Missing {marker!r}: {output[-1000:]!r}")
-
+    tui = Tui(harness.command("--interactive", "--no-color"), harness.environment())
     try:
-        wait_for(b"session")
-        for prompt, reply in [(b"alpha", b"first-reply"), (b"bravo", b"second-reply"), (b"/compact", b"private-draft")]:
-            os.write(master, prompt + b"\r")
-            wait_for(reply)
+        tui.wait_for(TUI_SETTLED)
+        tui.press("alpha\r", "first-reply", TUI_SETTLED)
+        tui.press("bravo\r", "second-reply", TUI_SETTLED)
+        tui.press("/compact\r", "private-draft")
         if apply:
             import sqlite3
             database=next(harness.home.rglob("sessions.sqlite3"))
@@ -448,9 +404,9 @@ def test_manual_compaction_preview_discard_or_apply_next_request(daimonos_binary
             send({"type":"preview_compaction","request_id":"retry-preview"})
             own=receive("compaction_preview",request_id="retry-preview")["draft_id"]
             instructions.write_text("refreshed launch rules")
-            os.write(master, b"e" + b"\x7f" * len("private-draft") + b"approved edit\r")
-            # The TUI redraws changed cells, not a complete line. Observe the public
-            # durability boundary before sending the next ordinary prompt.
+            tui.send("e" + "\x7f" * len("private-draft") + "approved edit\r")
+            # Observe the public durability boundary before sending the next
+            # ordinary prompt.
             deadline=time.monotonic()+8
             while time.monotonic()<deadline:
                 database=next(harness.home.rglob("sessions.sqlite3"),None)
@@ -474,11 +430,10 @@ def test_manual_compaction_preview_discard_or_apply_next_request(daimonos_binary
             send({"type":"apply_compaction","request_id":"stale","draft_id":own,"summary":"must not replace"})
             receive("error",request_id="stale",code="preview_stale")
         else:
-            os.write(master, b"q")
-        os.write(master, b"charlie\r")
-        wait_for(b"last-reply")
-        os.write(master, b"/quit\r")
-        assert proc.wait(timeout=5) == 0
+            tui.send("q")
+        tui.press("charlie\r", "last-reply")
+        tui.send("/quit\r")
+        assert tui.process.wait(timeout=5) == 0
         assert len(provider.requests) == len(replies) + 1
         summary_request = provider.requests[2]
         assert not summary_request.get("tools")
@@ -493,10 +448,7 @@ def test_manual_compaction_preview_discard_or_apply_next_request(daimonos_binary
             assert following[:-2] == original
         assert [m["content"] for m in following[-2:]] == ["second-reply", "charlie"]
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5)
-        os.close(master)
+        tui.close()
         if wire is not None:
             wire.close()
         if peer is not None:
@@ -630,11 +582,30 @@ def test_session_daemon_recovers_socket_after_sigkill(daimonos_binary, tmp_path)
     assert not instance_path.exists()
 
 
+def build_inputs(root):
+    """The paths that `build.rs` checks for uncommitted changes."""
+    listed = re.search(r"const INPUTS: .*?= \[(.*?)\];", (root / "build.rs").read_text(), re.S)
+    return re.findall(r'"([^"]+)"', listed.group(1))
+
+
+def expected_source_commit(root):
+    """What `build.rs` embeds for a build of this checkout (vikunja #1764)."""
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=root, text=True, capture_output=True, timeout=30)
+
+    head = git("rev-parse", "HEAD")
+    if head.returncode != 0:
+        return "unknown"
+    dirty = git("status", "--porcelain", "--", *build_inputs(root)).stdout.strip()
+    return head.stdout.strip() + ("-dirty" if dirty else "")
+
+
 def test_version_reports_build_identity_without_starting_services(daimonos_binary, tmp_path):
     import re
     import tomllib
 
-    embedded = os.environ.get("DAIMONOS_SOURCE_COMMIT", "unknown")
+    root = Path(__file__).resolve().parents[1]
+    embedded = os.environ.get("DAIMONOS_SOURCE_COMMIT") or expected_source_commit(root)
     override = "1" * 40 if embedded != "1" * 40 else "2" * 40
     package = tomllib.loads((Path(__file__).resolve().parents[1] / "Cargo.toml").read_text())["package"]["version"]
     run = subprocess.run([daimonos_binary, "--version"], cwd=tmp_path,

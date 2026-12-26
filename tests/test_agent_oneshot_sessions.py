@@ -30,6 +30,11 @@ def http_error(status, message):
     return {"kind": "error", "status": status, "message": message}
 
 
+def broken_stream():
+    """A reply that starts and then loses its connection."""
+    return {"kind": "broken"}
+
+
 class FakeProvider:
     """Serve scripted chat completions and record each request body."""
 
@@ -74,11 +79,29 @@ class FakeProvider:
                     payload = json.dumps({"error": {"message": reply["message"]}}).encode()
                     self._send(reply["status"], "application/json", payload)
                     return
+                if reply["kind"] == "broken":
+                    chunk = {"choices": [{"index": 0, "delta": {"content": "par"}}]}
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", "100000")
+                    self.end_headers()
+                    self.close_connection = True
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                    return
                 usage = reply["usage"] or {"prompt_tokens": 1, "completion_tokens": 1}
                 if body.get("stream"):
                     chunk = {"choices": [{"index": 0, "delta": reply["message"],
                                           "finish_reason": reply["finish_reason"]}], "usage": usage}
-                    payload = ("data: " + json.dumps(chunk) + "\n\ndata: [DONE]\n\n").encode()
+                    if "error" in reply:
+                        chunk["error"] = reply["error"]
+                    chunks = [chunk]
+                    if reply.get("usage_on_request"):
+                        # The OpenAI rule: usage comes only when requested, in
+                        # one last chunk that has no choices.
+                        chunk["usage"] = None
+                        if (body.get("stream_options") or {}).get("include_usage"):
+                            chunks.append({"choices": [], "usage": usage})
+                    payload = ("".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n").encode()
                     self._send(200, "text/event-stream", payload)
                 else:
                     document = {"choices": [{"index": 0, "message": reply["message"],
@@ -184,7 +207,151 @@ def test_output_json_is_the_only_stdout_content_when_a_tool_child_prints(daimono
     # Two calls: (1 + 1) and (20 non-cached + 100 cached, 9 output).
     assert doc["usage"]["input_tokens"] == 21
     assert doc["usage"]["output_tokens"] == 10
+    # The first reply left the cached count out, so the run has no total
+    # (vikunja #1870).
+    assert doc["usage"]["cache_read_tokens"] is None
+
+
+def test_output_json_has_token_counts_from_a_gateway_that_streams_usage_on_request(
+        daimonos_binary, tmp_path, fake_provider):
+    """vikunja #1814: without the request field, every count in the document is null."""
+    reply = text_reply("finished", usage={
+        "prompt_tokens": 120, "completion_tokens": 9,
+        "prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 5}})
+    reply["usage_on_request"] = True
+    provider = fake_provider([reply])
+    done = Harness(daimonos_binary, tmp_path, provider.port).agent("--output", "json", "go")
+    assert done.returncode == 0, done.stderr
+
+    assert provider.requests[0]["stream"] is True
+    doc = only_json_document(done.stdout)
+    assert doc["final_text"] == "finished"
+    assert doc["usage"]["input_tokens"] == 15
+    assert doc["usage"]["output_tokens"] == 9
     assert doc["usage"]["cache_read_tokens"] == 100
+    assert doc["usage"]["cache_write_tokens"] == 5
+
+
+FULL_USAGE = {"prompt_tokens": 120, "completion_tokens": 9,
+              "prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 5}}
+NO_CACHE_WRITES = {"prompt_tokens": 40, "completion_tokens": 3,
+                   "prompt_tokens_details": {"cached_tokens": 30}}
+
+
+def usage_counts(done):
+    assert done.returncode == 0, done.stderr
+    usage = only_json_document(done.stdout)["usage"]
+    return tuple(usage[f"{name}_tokens"] for name in ("input", "output", "cache_read", "cache_write"))
+
+
+def tool_then_text(first_usage, second_usage):
+    return [dict(tool_reply("exec", {"command": "echo", "args": ["hi"]}), usage=first_usage),
+            text_reply("finished", usage=second_usage)]
+
+
+@pytest.mark.parametrize("first, second, expected", [
+    # Konzern's case: a sum of 5 cache writes is not the total of the run.
+    (FULL_USAGE, NO_CACHE_WRITES, (25, 12, 130, None)),
+    (NO_CACHE_WRITES, FULL_USAGE, (25, 12, 130, None)),
+    (FULL_USAGE, FULL_USAGE, (30, 18, 200, 10)),
+    (NO_CACHE_WRITES, NO_CACHE_WRITES, (20, 6, 60, None)),
+])
+def test_output_json_has_no_total_for_a_count_that_one_reply_left_out(
+        daimonos_binary, tmp_path, fake_provider, first, second, expected):
+    """vikunja #1870."""
+    provider = fake_provider(tool_then_text(first, second))
+    done = Harness(daimonos_binary, tmp_path, provider.port).agent("--output", "json", "go")
+    assert len(provider.requests) == 2
+    assert usage_counts(done) == expected
+
+
+def test_a_broken_reply_makes_the_token_totals_unknown_but_a_refused_one_does_not(
+        daimonos_binary, tmp_path, fake_provider):
+    """vikunja #1870: the provider may charge for a reply that broke off. A 503 did no work."""
+    broken = fake_provider([broken_stream(), text_reply("finished", usage=FULL_USAGE)])
+    done = Harness(daimonos_binary, tmp_path / "broken", broken.port).agent("--output", "json", "go")
+    assert len(broken.requests) == 2
+    assert usage_counts(done) == (None, None, None, None)
+
+    refused = fake_provider([http_error(503, "overloaded"), text_reply("finished", usage=FULL_USAGE)])
+    done = Harness(daimonos_binary, tmp_path / "refused", refused.port).agent("--output", "json", "go")
+    assert len(refused.requests) == 2
+    assert usage_counts(done) == (15, 9, 100, 5)
+
+
+def log_events(tmp_path, name):
+    lines = [line for path in sorted((tmp_path / "logs").iterdir()) for line in path.read_text().splitlines()]
+    return [event["fields"] for event in map(json.loads, lines) if event["fields"].get("event") == name]
+
+
+def unfinished(finish_reason=None, usage=None):
+    return dict(text_reply("half an answ", usage=usage), finish_reason=finish_reason)
+
+
+def test_a_reply_without_a_finish_reason_is_retried(daimonos_binary, tmp_path, fake_provider):
+    """vikunja #1875: it ended a 93-request run with an error and no message."""
+    provider = fake_provider([unfinished(usage=FULL_USAGE), text_reply("finished", usage=FULL_USAGE)])
+    done = Harness(daimonos_binary, tmp_path, provider.port).agent("--output", "json", "go")
+    assert len(provider.requests) == 2
+    # The attempt that broke off reported its tokens, so they are counted.
+    assert usage_counts(done) == (30, 18, 200, 10)
+    assert only_json_document(done.stdout)["final_text"] == "finished"
+
+
+def test_the_final_text_is_whole_after_the_turn_is_resumed(daimonos_binary, tmp_path, fake_provider):
+    """vikunja #1880: after three broken replies the model was told to continue
+    the partial text, and `final_text` had only the continuation."""
+    provider = fake_provider([unfinished()] * 3 + [text_reply("finished")])
+    done = Harness(daimonos_binary, tmp_path, provider.port).agent("--output", "json", "go")
+    assert done.returncode == 0, done.stderr
+    assert only_json_document(done.stdout)["final_text"] == "finished"
+    # The resumed request is the first one again.
+    assert len(provider.requests) == 4
+    assert provider.requests[3]["messages"] == provider.requests[0]["messages"]
+
+
+def test_a_provider_error_that_ends_the_run_is_explained_and_logged(daimonos_binary, tmp_path, fake_provider):
+    """vikunja #1875."""
+    in_band = dict(text_reply(""), finish_reason="error",
+                   error={"code": 402, "message": "Insufficient credits"})
+    for number, (reply, expected) in enumerate([(unfinished("new_reason"), "new_reason"),
+                                                (in_band, "Insufficient credits")]):
+        case = tmp_path / str(number)
+        provider = fake_provider([reply])
+        done = Harness(daimonos_binary, case, provider.port).agent("--output", "json", "go")
+        assert done.returncode == 1, done.stderr
+        doc = only_json_document(done.stdout)
+        assert doc["stop_reason"] == "error"
+        assert expected in doc["error_message"]
+        assert len(provider.requests) == 1
+        events = log_events(case, "provider_error_ended_run")
+        assert [event["error"] for event in events] == [doc["error_message"]]
+
+
+def test_the_log_has_the_usage_of_each_reply_and_no_content(daimonos_binary, tmp_path, fake_provider):
+    """vikunja #1870: a caller can see which reply left a count out."""
+    provider = fake_provider([http_error(503, "overloaded"), *tool_then_text(FULL_USAGE, NO_CACHE_WRITES)])
+    harness = Harness(daimonos_binary, tmp_path, provider.port)
+    harness.config.write_text(harness.config.read_text().replace('level="warn"', 'level="info"'))
+    done = harness.agent("--output", "json", "PROMPT_MARKER")
+    assert done.returncode == 0, done.stderr
+
+    lines = [line for path in sorted((tmp_path / "logs").iterdir()) for line in path.read_text().splitlines()]
+    events = [json.loads(line) for line in lines if "provider_usage_reported" in line]
+    counts = [{key: value for key, value in event["fields"].items()
+               if key.endswith("_tokens") or key in ("attempt", "usage_expected", "not_reported")}
+              for event in events]
+    assert counts == [
+        {"attempt": 1, "usage_expected": False, "not_reported": ""},
+        {"attempt": 2, "usage_expected": True, "not_reported": "reasoning_output_tokens",
+         "prompt_tokens": 120, "input_tokens": 15, "output_tokens": 9,
+         "cache_read_tokens": 100, "cache_write_tokens": 5},
+        {"attempt": 1, "usage_expected": True,
+         "not_reported": "reasoning_output_tokens,cache_write_tokens",
+         "prompt_tokens": 40, "input_tokens": 10, "output_tokens": 3, "cache_read_tokens": 30},
+    ]
+    text = json.dumps(events)
+    assert "PROMPT_MARKER" not in text and "finished" not in text
 
 
 def test_output_json_reports_a_provider_error_and_exits_non_zero(daimonos_binary, tmp_path, fake_provider):
@@ -209,6 +376,48 @@ def test_output_json_reports_a_context_overflow(daimonos_binary, tmp_path, fake_
     assert doc["context_overflow"] is True
     # No compaction and no retry: one request reached the provider.
     assert len(provider.requests) == 1
+
+
+# --- prompt-cache notice (vikunja #1813) ---
+
+CACHE_NOTICE = "prompt_cache_model_not_marked"
+
+
+def cache_run(binary, tmp_path, fake_provider, model, prompt_cache):
+    """Run two model calls with `--output json`. Return the run and its request bodies."""
+    provider = fake_provider([tool_reply("exec", {"command": "echo", "args": ["hi"]}), text_reply("finished")])
+    harness = Harness(binary, tmp_path, provider.port)
+    with harness.agent_env.open("a") as env:
+        env.write(f"DAIMONOS_AGENT_PROMPT_CACHE={prompt_cache}\n")
+    done = harness.agent("--model", model, "--output", "json", "run echo")
+    assert done.returncode == 0, done.stderr
+    assert len(provider.requests) == 2
+    return done, provider.requests
+
+
+def test_an_unmarked_model_is_reported_once_when_caching_is_on(daimonos_binary, tmp_path, fake_provider):
+    done, requests = cache_run(daimonos_binary, tmp_path, fake_provider, "test/model", "on")
+    assert "cache_control" not in json.dumps(requests)
+    notices = [line for line in done.stderr.splitlines() if CACHE_NOTICE in line]
+    assert len(notices) == 1, done.stderr
+    assert "test/model" in notices[0]
+
+    # The notice does not reach the result document.
+    doc = only_json_document(done.stdout)
+    assert doc["final_text"] == "finished"
+    assert CACHE_NOTICE not in done.stdout
+
+
+def test_no_cache_notice_when_caching_is_off(daimonos_binary, tmp_path, fake_provider):
+    done, requests = cache_run(daimonos_binary, tmp_path, fake_provider, "test/model", "off")
+    assert "cache_control" not in json.dumps(requests)
+    assert CACHE_NOTICE not in done.stderr
+
+
+def test_no_cache_notice_for_a_marked_gateway_model(daimonos_binary, tmp_path, fake_provider):
+    done, requests = cache_run(daimonos_binary, tmp_path, fake_provider, "claude-sonnet-5.6", "on")
+    assert [json.dumps(body).count('"cache_control"') for body in requests] == [1, 1]
+    assert CACHE_NOTICE not in done.stderr
 
 
 # --- named sessions (--session-id) ---
@@ -526,6 +735,7 @@ def finish(reason):
 def test_only_an_error_stop_reason_exits_non_zero(daimonos_binary, tmp_path, fake_provider):
     cases = [
         (finish("stop"), "end_turn", 0),
+        (finish("length"), "max_tokens", 0),
         (finish("max_tokens"), "max_tokens", 0),
         (finish("content_filter"), "refusal", 0),
         (http_error(400, "bad request from the fake provider"), "error", 1),

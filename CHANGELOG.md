@@ -9,16 +9,114 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
-- The `agent_runs` analytics table stored `0` for a token count the provider
-  never reported, while the run document reports `null` for the same run, so
-  `cache_write_tokens` could read `null` in one and `0` in the other. The four
-  usage columns are now nullable and an unreported count is stored as NULL, the
-  distinction ADR-041 made in the provider layer. An existing `analytics.db` is
-  migrated on open by rebuilding the table; rows written before the migration
-  keep their stored values, since nothing recorded which of their zeros were
-  unknown. `daimonos --stats` prints `unknown` for a total no run reported,
-  notes how many runs had unreported usage, and computes the cache hit rate
-  only over runs that reported the cache split (vikunja #1763).
+- The `agent_runs` table of `analytics.db` stored a number for a token count that
+  the result document of the same run reported as `null`: `0`, or the sum of the
+  replies that did report it. Such a count is now NULL. An existing database is
+  changed the first time this version opens it. Its old rows keep their numbers,
+  because nothing recorded which of them were unknown. `daimonos --stats` prints
+  `unknown` for a total that no run reported, says how many runs left a count
+  out, and calculates the cache hit rate only from runs that reported both the
+  input and the cache reads (vikunja #1763).
+- When an ACP session changed to the next model of `DAIMONOS_AGENT_MODELS`
+  after a provider failure, the request to that model had an empty assistant
+  message at the end, which a provider can reject. The message is now dropped.
+  This affected the `openrouter` provider (vikunja #1882).
+
+## [0.2.5] - 2026-12-25
+
+### Fixed
+
+- When a provider broke off the same reply three times in a row, `final_text`
+  of a one-shot run could have only the end of the answer, with
+  `stop_reason: "end_turn"` and exit code 0. The model was told to continue the
+  partial text of the third reply. The partial text is now dropped and the whole
+  reply is requested again. Only 0.2.4 has this defect (vikunja #1880).
+
+## [0.2.4] - 2026-12-25
+
+### Changed
+
+- Daimonos starts faster: about 90 ms instead of 210 ms on a laptop with all
+  supported tools installed. It now checks which tools are installed at the
+  same time instead of one after another. The same tools are offered as before.
+  A machine with no spare CPU gains little (vikunja #1836).
+
+### Added
+
+- The log has a `provider_usage_reported` event for each provider reply, with
+  the token counts as the provider reported them and the names of the counts it
+  left out. It has no prompt or reply text (vikunja #1870).
+- The log has a `provider_error_ended_run` event when a provider error ends a
+  run, and an `old_tool_results_dropped` warning when old tool results are
+  removed from the context (vikunja #1875).
+
+### Fixed
+
+- A provider reply that ended without a finish reason ended the run at once,
+  with `stop_reason: "error"` and no `error_message`. It is now retried like a
+  lost connection, within the same limits, and each attempt counts in the token
+  totals. Every error now has a message: it names a finish reason that Daimonos
+  does not know, and with the `openrouter` provider it includes an error that
+  the gateway sent inside the reply, which was ignored before (vikunja #1875).
+- A token count in the `--output json` document is now a complete total or
+  `null`. If one reply reported cache writes and the next left them out, the
+  document gave the sum of the first as the total of the run, which made the run
+  look cheaper than it was. **Meaning change:** `input_tokens`, `output_tokens`,
+  `cache_read_tokens` and `cache_write_tokens` are now `null` when any reply left
+  the count out, or when a request failed in a way that may have been charged,
+  such as a broken stream that was then retried. A caller can therefore see
+  `null` where it saw a number before. No field was renamed, and
+  `schema_version` stays 1 (vikunja #1870).
+- With the `anthropic` provider, a stream that ended early reported the
+  placeholder output count from its start as the real one. It now reports none
+  (vikunja #1870).
+- `daimonos --version` reports the commit the binary was built from. Every
+  published binary up to 0.2.3 reported `source_commit unknown`, because no
+  release build set the value. A build from a Git checkout now reports its
+  commit too, with `-dirty` if a file that goes into the binary had an
+  uncommitted change. A build without Git metadata still reports `unknown`
+  (vikunja #1764).
+
+## [0.2.3] - 2026-12-24
+
+### Added
+
+- The `background` tool has a `list` action. `poll` and `kill` need the pid that
+  `start` returned, so an agent that lost it, for example to context compaction,
+  could not reach its own running job. `list` returns each job of the session
+  with its pid, command, arguments and state: running, or the exit code or
+  signal that ended it. It changes nothing: `poll` still collects the result.
+  The new setting `process.background_command_max_chars` (default 500) limits
+  the command text kept for each job (vikunja #1752).
+
+## [0.2.2] - 2026-12-24
+
+### Changed
+
+- Releases no longer include macOS binaries for now. 0.2.1 is the last release
+  that has them; for a newer version on macOS, build from source
+  (vikunja #1818).
+
+### Fixed
+
+- With the `openrouter` provider, streamed replies now carry token counts from
+  gateways that send them only on request. Such a run reported `null` for every
+  token count, including `cache_read_tokens`, so a caller could not see whether
+  prompt caching worked. Streaming requests now send
+  `stream_options: {"include_usage": true}` (vikunja #1814).
+
+- With the `openrouter` provider, a reply cut off at the output token limit is
+  reported as `max_tokens` instead of `error` with "unknown error". Chat
+  completions marks such a reply with `finish_reason: "length"`, which was not
+  recognised, so `DAIMONOS_AGENT_AUTO_CONTINUE` never applied to it either
+  (vikunja #1809).
+
+- With the `openrouter` provider, `DAIMONOS_AGENT_PROMPT_CACHE=on` now applies to
+  Claude models under any gateway's name, such as `claude-sonnet-5.6`. The cache
+  marker was sent only for IDs that start with OpenRouter's `anthropic/` prefix,
+  so other gateways got no marker and no caching, without a message. When
+  caching is on and the selected model gets no marker, one warning per run now
+  says so (vikunja #1813).
 
 ## [0.2.1] - 2026-12-15
 

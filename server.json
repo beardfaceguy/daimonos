@@ -3,7 +3,7 @@
   "name": "io.github.beardfaceguy/daimonos",
   "title": "Daimonos",
   "description": "Agent-optimized MCP server with structured JSON tools. 20-45% token savings.",
-  "version": "0.2.1",
+  "version": "0.2.5",
   "repository": {
     "url": "https://github.com/beardfaceguy/daimonos",
     "source": "github"
@@ -17,16 +17,6 @@
     {
       "registryType": "mcpb",
       "identifier": "https://github.com/beardfaceguy/daimonos/releases/download/VERSION_PLACEHOLDER/daimonos-aarch64-linux.mcpb",
-      "transport": { "type": "stdio" }
-    },
-    {
-      "registryType": "mcpb",
-      "identifier": "https://github.com/beardfaceguy/daimonos/releases/download/VERSION_PLACEHOLDER/daimonos-aarch64-macos.mcpb",
-      "transport": { "type": "stdio" }
-    },
-    {
-      "registryType": "mcpb",
-      "identifier": "https://github.com/beardfaceguy/daimonos/releases/download/VERSION_PLACEHOLDER/daimonos-x86_64-macos.mcpb",
       "transport": { "type": "stdio" }
     },
     {

@@ -596,15 +596,12 @@ ERROR tests/test_qux.py::test_setup - fixture failed
     #[cfg(unix)]
     #[tokio::test]
     async fn structured_pytest_rejects_managed_capture_truncation() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("pytest");
-        std::fs::write(
+        crate::test_support::write_executable(
             &fake,
             "#!/bin/sh\n/usr/bin/python3 -c 'print(\"x\" * 1000)'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut env = HashMap::new();
         env.insert("PATH".into(), dir.path().display().to_string());
         let cfg = crate::config::ProcessConfig {
@@ -615,7 +612,7 @@ ERROR tests/test_qux.py::test_setup - fixture failed
             .run_command_with_config("run", dir.path(), &env, None, None, &cfg)
             .await
             .unwrap_err();
-        assert!(error.contains("output exceeded"));
+        assert!(error.contains("output exceeded"), "{error}");
     }
 
     #[tokio::test]

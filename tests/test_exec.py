@@ -1,6 +1,7 @@
 """Tests for exec MCP tool."""
 
 import json
+import time
 
 
 def test_exec_captures_stdout(daimonos):
@@ -351,3 +352,60 @@ def test_background_kill_stops_a_running_job(daimonos):
     gone = daimonos.call_tool("background", {"action": "poll", "pid": pid})
     assert gone.get("isError") is True, gone
     assert "no process with pid" in gone["content"][0]["text"], gone
+
+
+def background(daimonos, **arguments):
+    result = daimonos.call_tool("background", arguments)
+    assert result.get("isError") is not True, result
+    return json.loads(result["content"][0]["text"])
+
+
+def wait_for_finished_job(daimonos):
+    """List until the only job has ended, and return its entry."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        jobs = background(daimonos, action="list")["jobs"]
+        assert len(jobs) == 1, jobs
+        if jobs[0]["running"] is False:
+            return jobs[0]
+        time.sleep(0.05)
+    raise AssertionError(f"the job never ended: {jobs}")
+
+
+def test_background_list_recovers_a_lost_pid(daimonos):
+    """#1752: poll and kill need the pid that start returned. An agent that
+    lost it, for example to context compaction, gets it back from list."""
+    assert background(daimonos, action="list")["jobs"] == []
+    started = background(daimonos, action="start", command="sleep", args=["60"])
+
+    jobs = background(daimonos, action="list")["jobs"]
+    assert len(jobs) == 1, jobs
+    assert jobs[0]["pid"] == started["pid"]
+    assert jobs[0]["running"] is True
+    assert (jobs[0]["command"], jobs[0]["args"]) == ("sleep", ["60"])
+    assert jobs[0]["log"] == started["log"]
+
+    assert background(daimonos, action="kill", pid=jobs[0]["pid"])["ok"] is True
+    assert background(daimonos, action="list")["jobs"] == []
+
+
+def test_background_list_keeps_a_finished_job_for_poll(daimonos):
+    """list only looks: poll still collects the exit code and the output."""
+    background(daimonos, action="start", command="sh", args=["-c", "echo done; exit 3"])
+    job = wait_for_finished_job(daimonos)
+    assert job["exit"] == 3, job
+    assert "signal" not in job, job
+
+    polled = background(daimonos, action="poll", pid=job["pid"])
+    assert (polled["running"], polled["exit"], polled["tail"]) == (False, 3, "done")
+    assert background(daimonos, action="list")["jobs"] == []
+
+
+def test_background_list_names_the_signal_that_ended_a_job(daimonos):
+    """A job that a signal ended has no exit code. SIGKILL, because a shell can
+    handle SIGTERM and exit normally. Separate args, because one string with
+    spaces runs under a second shell, which turns the signal into an exit code."""
+    background(daimonos, action="start", command="sh", args=["-c", "kill -KILL $$"])
+    job = wait_for_finished_job(daimonos)
+    assert job["signal"] == 9, job
+    assert "exit" not in job, job

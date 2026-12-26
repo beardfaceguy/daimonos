@@ -326,6 +326,30 @@ impl Default for ProviderRetryConfig {
     }
 }
 
+/// The history to send after a failed attempt, to the same model or to a backup
+/// model. The attempt's assistant message is the last one in `messages`.
+///
+/// Partial content stays, because the user already watched it stream. An empty
+/// message is dropped: providers reject empty assistant content (vikunja #1882).
+///
+/// The history then ends on a user turn. A truncated tool call gets its
+/// synthetic tool_result from `close_orphan_tool_calls`, and partial text gets
+/// the resume nudge.
+fn history_after_failed_attempt(mut messages: Vec<Message>) -> Vec<Message> {
+    if messages
+        .last()
+        .is_some_and(|m| m.role == Role::Assistant && m.content.is_empty())
+    {
+        messages.pop();
+    }
+    let text_only = !has_orphan_tool_calls(&messages);
+    messages = close_orphan_tool_calls(messages);
+    if text_only && messages.last().is_some_and(|m| m.role == Role::Assistant) {
+        messages.push(Message::user(ERROR_RESUME_NUDGE));
+    }
+    messages
+}
+
 /// The next model to try after `active` in an ordered failover chain, or `None`
 /// when `active` is the last entry (or absent from the chain).
 ///
@@ -390,26 +414,69 @@ pub struct ConfigInvalid {
 
 // --- Pure helpers ---
 
+/// Add one reply, or one total, to a total. See [`Usage::plus`].
 pub fn accumulate_usage(acc: Usage, turn: Usage) -> Usage {
-    Usage {
-        prompt_reported: acc.prompt_reported || turn.prompt_reported,
-        input: acc.input + turn.input,
-        output_reported: acc.output_reported || turn.output_reported,
-        output: acc.output + turn.output,
-        // Aggregates carry the subtotal of provider-reported details. `None`
-        // survives only when no call reported the field; mixed-provider
-        // failover therefore remains visibly partial instead of fabricating a
-        // token count for the unreported call.
-        reasoning_output: match (acc.reasoning_output, turn.reasoning_output) {
-            (None, None) => None,
-            (left, right) => Some(left.unwrap_or(0) + right.unwrap_or(0)),
-        },
-        thinking_bytes: acc.thinking_bytes.saturating_add(turn.thinking_bytes),
-        cache_read_reported: acc.cache_read_reported || turn.cache_read_reported,
-        cache_read: acc.cache_read + turn.cache_read,
-        cache_write_reported: acc.cache_write_reported || turn.cache_write_reported,
-        cache_write: acc.cache_write + turn.cache_write,
-    }
+    acc.plus(turn)
+}
+
+/// Log the token counts of one provider reply as the provider reported them
+/// (vikunja #1870), so that a total of `null` can be traced to the reply that
+/// left the count out.
+///
+/// A count that was not reported has no field and is named in `not_reported`;
+/// a reported zero is `0`. Token counts only: never prompt or reply text.
+pub(crate) fn log_provider_usage(
+    kind: &'static str,
+    model: &str,
+    ordinal: u64,
+    attempt: u64,
+    resp: &crate::providers::LlmResponse,
+) {
+    let usage = &resp.usage;
+    tracing::info!(
+        target: "daimonos::agent",
+        event = "provider_usage_reported",
+        kind,
+        model,
+        ordinal,
+        attempt,
+        stop_reason = resp.stop_reason.as_str(),
+        // False when the provider did no work, such as a refused request.
+        usage_expected = usage.expected,
+        prompt_tokens = usage.reported_prompt_tokens(),
+        input_tokens = usage.reported_input_tokens(),
+        output_tokens = usage.reported_output_tokens(),
+        reasoning_output_tokens = usage.reasoning_output,
+        cache_read_tokens = usage.reported_cache_read(),
+        cache_write_tokens = usage.reported_cache_write(),
+        not_reported = usage.unreported_counts().join(","),
+        "provider reply usage"
+    );
+}
+
+/// Used when a provider gives an error and no message.
+const ERROR_WITHOUT_REASON: &str = "the provider reported an error and gave no reason";
+
+/// Log a provider error that ends the run (vikunja #1875). An error that is
+/// retried has its own line, so this one is the last word on the failure.
+fn log_run_ending_error(
+    model: &str,
+    ordinal: u64,
+    attempts: u32,
+    resp: &crate::providers::LlmResponse,
+) {
+    tracing::error!(
+        target: "daimonos::agent",
+        event = "provider_error_ended_run",
+        model,
+        ordinal,
+        // Of the last request, retries included.
+        attempts,
+        retryable = resp.retryable,
+        context_overflow = resp.context_overflow,
+        error = resp.error_message.as_deref().unwrap_or(ERROR_WITHOUT_REASON),
+        "a provider error ended the run"
+    );
 }
 
 fn response_to_content(resp: Response) -> String {
@@ -659,6 +726,19 @@ async fn microcompact_agent_history(
     let stats = crate::tool_output::microcompact_history(messages, &cfg).await;
     if stats.results_pruned == 0 && stats.arguments_pruned == 0 {
         return false;
+    }
+    if stats.results_pruned > 0 {
+        // An agent that lost what it read may read it again, so say it at the
+        // default level (vikunja #1875). Counts only, never the content.
+        tracing::warn!(
+            target: "daimonos::agent",
+            event = "old_tool_results_dropped",
+            results_dropped = stats.results_pruned,
+            estimated_tokens_dropped = stats.estimated_tokens_saved,
+            budget_tokens = cfg.intra_turn_result_budget_tokens,
+            "dropped old tool results from the context; raise \
+             tool_output.intra_turn_result_budget_tokens to keep more"
+        );
     }
 
     let (analytics, external_session_id) = {
@@ -1184,8 +1264,8 @@ async fn run_inner(
             });
         // Transient failures are retried in place with bounded backoff (#1240).
         // The retry sits inside the generation so one logical model turn stays
-        // one generation: a 5xx bills no tokens, so there is nothing to
-        // attribute to a separate attempt.
+        // one generation. An attempt that may have been charged still counts
+        // in the run's usage, where it makes the totals unknown (#1870).
         let mut retries = 0u32;
         let mut thinking_bytes = 0u64;
         let mut resp = loop {
@@ -1230,9 +1310,17 @@ async fn run_inner(
                         .await
                 }
             };
+            log_provider_usage(
+                "agent",
+                &opts.model,
+                ordinal,
+                u64::from(retries) + 1,
+                &attempt,
+            );
             if !attempt.retryable || retries >= config.provider_retry.max_attempts {
                 break attempt;
             }
+            total_usage = accumulate_usage(total_usage, attempt.usage.clone());
             retries += 1;
             let delay = retry_backoff(config.provider_retry.base_delay, retries);
             tracing::warn!(
@@ -1254,6 +1342,12 @@ async fn run_inner(
         // assistant-prefill request on the next loop iteration (#1463).
         let malformed_tool_use = crate::providers::tool_use_missing_structured_call(&resp);
         resp = crate::providers::validate_response_shape(resp);
+        // Every adapter explains its errors. This keeps the promise to callers
+        // that an error has a message if one ever does not (#1875).
+        if resp.stop_reason == StopReason::Error {
+            resp.error_message
+                .get_or_insert_with(|| ERROR_WITHOUT_REASON.to_string());
+        }
         // Providers report reasoning tokens inconsistently, but every adapter
         // crosses this shared stream boundary. Count exact UTF-8 bytes here so
         // the metric is provider-neutral and never guessed from token ratios.
@@ -1430,6 +1524,7 @@ async fn run_inner(
                     // classifier emits no `error_results` for an endpoint
                     // error, so there is no unanswered tool call to pair.
                     let _ = error_results;
+                    log_run_ending_error(&opts.model, ordinal, retries + 1, &resp);
                     if let Some(sink) = &config.final_output_sink {
                         *sink.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(FinalOutputOutcome::Failure(state.failure_json(&failure)));
@@ -1567,6 +1662,10 @@ async fn run_inner(
                         resp.error_message.as_deref().unwrap_or("unknown")
                     ));
                 }
+                messages = history_after_failed_attempt(messages);
+                if let Some(journal) = &journal {
+                    journal.checkpoint(&messages).await;
+                }
                 failover_model = Some(to);
                 continue;
             }
@@ -1607,26 +1706,7 @@ async fn run_inner(
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                // The errored attempt's assistant message was pushed above.
-                // Keep partial content — it is a valid continuation seed and
-                // the user already watched it stream — but drop an empty husk:
-                // providers reject empty assistant content.
-                if messages
-                    .last()
-                    .is_some_and(|m| m.role == Role::Assistant && m.content.is_empty())
-                {
-                    messages.pop();
-                }
-                // Restore role alternation: a truncated tool call gets its
-                // synthetic tool_result from `close_orphan_tool_calls`; a
-                // trailing partial text turn gets the resume nudge. Either way
-                // the history ends on a user turn, so thinking/prefill
-                // constraints are untouched.
-                let text_only = !has_orphan_tool_calls(&messages);
-                messages = close_orphan_tool_calls(messages);
-                if text_only && messages.last().is_some_and(|m| m.role == Role::Assistant) {
-                    messages.push(Message::user(ERROR_RESUME_NUDGE));
-                }
+                messages = history_after_failed_attempt(messages);
                 if let Some(journal) = &journal {
                     journal.checkpoint(&messages).await;
                 }
@@ -1637,6 +1717,9 @@ async fn run_inner(
             | StopReason::Refusal
             | StopReason::Aborted
             | StopReason::Error => {
+                if resp.stop_reason == StopReason::Error {
+                    log_run_ending_error(&opts.model, ordinal, retries + 1, &resp);
+                }
                 return AgentResult {
                     messages: close_orphan_tool_calls(messages),
                     usage: total_usage,
@@ -2683,6 +2766,13 @@ impl SummaryRequest {
                     .instrument(generation.span().clone())
                     .await;
                 generation.finish(&resp);
+                log_provider_usage(
+                    "compaction_summary",
+                    &self.opts.model,
+                    ordinal,
+                    summary_attempts,
+                    &resp,
+                );
                 usage = accumulate_usage(std::mem::take(&mut usage), resp.usage.clone());
                 if let Some(log_cfg) = &self.token_log {
                     let context_composition =
@@ -3997,6 +4087,64 @@ mod tests {
             vec!["model-a", "model-a", "model-b", "model-b", "model-c"],
             "should exhaust each model's retries before advancing"
         );
+    }
+
+    /// vikunja #1882: the failed attempt left an empty assistant message, and
+    /// the backup model got it with the conversation. Providers reject that.
+    #[tokio::test]
+    async fn a_backup_model_gets_the_same_messages_as_the_failed_model() {
+        struct HistoryProbe {
+            seen: Mutex<Vec<(String, String)>>,
+        }
+        #[async_trait]
+        impl LlmProvider for HistoryProbe {
+            async fn complete(&self, ctx: &Context, opts: &CompleteOpts) -> LlmResponse {
+                let history = format!("{:?}", ctx.messages);
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((opts.model.clone(), history));
+                if opts.model == "model-c" {
+                    end_turn_resp_with_text("answer")
+                } else {
+                    LlmResponse::retryable_error("API 529: overloaded")
+                }
+            }
+        }
+        let provider = HistoryProbe {
+            seen: Mutex::new(Vec::new()),
+        };
+        let config = AgentConfig {
+            opts: CompleteOpts {
+                model: "model-a".into(),
+                ..CompleteOpts::default()
+            },
+            provider_retry: ProviderRetryConfig {
+                max_attempts: 0,
+                base_delay: std::time::Duration::ZERO,
+                failover_models: vec!["model-a".into(), "model-b".into(), "model-c".into()],
+            },
+            ..AgentConfig::default()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let result = run(
+            &provider,
+            shared(session_in(dir.path())),
+            vec![Message::user("hi")],
+            &config,
+        )
+        .await;
+
+        assert_eq!(result.stop_reason, StopReason::EndTurn);
+        let seen = provider.seen.lock().unwrap().clone();
+        let models: Vec<&str> = seen.iter().map(|(model, _)| model.as_str()).collect();
+        assert_eq!(models, ["model-a", "model-b", "model-c"]);
+        assert_eq!(seen[1].1, seen[0].1, "model-b");
+        assert_eq!(seen[2].1, seen[0].1, "model-c");
+        // The saved conversation has only the prompt and the answer.
+        assert_eq!(result.messages.len(), 2, "{:?}", result.messages);
+        assert_eq!(last_assistant_text(&result.messages), "answer");
     }
 
     /// Fails the first `failures` calls with a transient error, then succeeds.
@@ -6549,6 +6697,7 @@ mod tests {
     #[test]
     fn token_log_line_has_expected_fields() {
         let usage = Usage {
+            expected: true,
             prompt_reported: true,
             input: 120,
             output_reported: true,
@@ -6917,6 +7066,172 @@ mod tests {
         let total = accumulate_usage(mock_usage(500, 250), Usage::default());
         assert_eq!(total.input, 500);
         assert_eq!(total.output, 250);
+    }
+
+    /// The usage of one chat-completions reply, parsed as the adapter does.
+    fn reply_usage(usage: serde_json::Value) -> Usage {
+        crate::providers::openrouter::parse_response(&json!({
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": usage,
+        }))
+        .usage
+    }
+
+    /// The four counts as the result document reports them.
+    fn reported(usage: &Usage) -> [Option<u64>; 4] {
+        [
+            usage.reported_input_tokens(),
+            usage.reported_output_tokens(),
+            usage.reported_cache_read(),
+            usage.reported_cache_write(),
+        ]
+    }
+
+    fn full_reply() -> Usage {
+        reply_usage(json!({
+            "prompt_tokens": 120, "completion_tokens": 9,
+            "prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 5},
+        }))
+    }
+
+    /// vikunja #1870: the sum of the replies that reported a count is not the
+    /// total of the run. It must not be given as one.
+    #[test]
+    fn a_count_that_one_reply_left_out_has_no_total() {
+        let cases = [
+            (
+                "cache writes",
+                json!({"prompt_tokens": 10, "completion_tokens": 2,
+                       "prompt_tokens_details": {"cached_tokens": 0}}),
+                [Some(25), Some(11), Some(100), None],
+            ),
+            (
+                "cache reads",
+                json!({"prompt_tokens": 10, "completion_tokens": 2,
+                       "prompt_tokens_details": {"cache_write_tokens": 0}}),
+                [Some(25), Some(11), None, Some(5)],
+            ),
+            (
+                "output",
+                json!({"prompt_tokens": 10,
+                       "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}}),
+                [Some(25), None, Some(100), Some(5)],
+            ),
+            (
+                "prompt",
+                json!({"completion_tokens": 2,
+                       "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}}),
+                [None, Some(11), Some(100), Some(5)],
+            ),
+            ("everything", json!(null), [None; 4]),
+        ];
+        for (left_out, second, expected) in cases {
+            let second = reply_usage(second);
+            for (first, then) in [
+                (full_reply(), second.clone()),
+                (second.clone(), full_reply()),
+            ] {
+                let total = [first, then]
+                    .into_iter()
+                    .fold(Usage::default(), accumulate_usage);
+                assert_eq!(reported(&total), expected, "left out: {left_out}");
+                // A later complete reply does not make the total complete again,
+                // and adding a finished total to an empty one changes nothing.
+                let session = accumulate_usage(Usage::default(), total.clone());
+                assert_eq!(reported(&session), expected, "left out: {left_out}");
+                let later = reported(&accumulate_usage(total, full_reply()));
+                assert_eq!(
+                    later.map(|n| n.is_none()),
+                    expected.map(|n| n.is_none()),
+                    "left out: {left_out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn counts_that_every_reply_reported_are_summed_and_a_zero_counts() {
+        let zeros = reply_usage(json!({
+            "prompt_tokens": 0, "completion_tokens": 0,
+            "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+        }));
+        let total = accumulate_usage(
+            accumulate_usage(
+                accumulate_usage(Usage::default(), full_reply()),
+                zeros.clone(),
+            ),
+            full_reply(),
+        );
+        assert_eq!(reported(&total), [Some(30), Some(18), Some(200), Some(10)]);
+        assert_eq!(
+            reported(&accumulate_usage(Usage::default(), zeros)),
+            [Some(0); 4]
+        );
+        assert_eq!(
+            reported(&accumulate_usage(Usage::default(), full_reply())),
+            reported(&full_reply()),
+            "a run with one reply has the counts of that reply"
+        );
+    }
+
+    /// Compaction and budgets read the raw counters, so these keep the sum of
+    /// what was reported.
+    #[test]
+    fn an_unknown_total_keeps_the_partial_sum_in_the_raw_counters() {
+        let total = accumulate_usage(full_reply(), reply_usage(json!(null)));
+        assert_eq!(reported(&total), [None; 4]);
+        assert_eq!(
+            (
+                total.input,
+                total.output,
+                total.cache_read,
+                total.cache_write
+            ),
+            (15, 9, 100, 5)
+        );
+        assert_eq!(total.prompt_tokens(), 120);
+    }
+
+    /// An attempt that broke off may have been charged. Its retry must not
+    /// hide it (vikunja #1870).
+    #[tokio::test]
+    async fn a_retried_attempt_that_may_have_been_charged_makes_the_totals_unknown() {
+        struct BreaksOnce(Mutex<u32>);
+        #[async_trait]
+        impl LlmProvider for BreaksOnce {
+            async fn complete(&self, _ctx: &Context, _opts: &CompleteOpts) -> LlmResponse {
+                let mut calls = self.0.lock().unwrap();
+                *calls += 1;
+                if *calls == 1 {
+                    return LlmResponse::retryable_error("stream error: connection reset");
+                }
+                LlmResponse {
+                    usage: full_reply(),
+                    ..end_turn_resp()
+                }
+            }
+        }
+        let provider = BreaksOnce(Mutex::new(0));
+        let config = AgentConfig {
+            provider_retry: ProviderRetryConfig {
+                max_attempts: 1,
+                base_delay: std::time::Duration::ZERO,
+                failover_models: vec![],
+            },
+            ..AgentConfig::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let result = run(
+            &provider,
+            shared(session_in(dir.path())),
+            vec![Message::user("hi")],
+            &config,
+        )
+        .await;
+        assert_eq!(result.stop_reason, StopReason::EndTurn);
+        assert_eq!(*provider.0.lock().unwrap(), 2);
+        assert_eq!(reported(&result.usage), [None; 4]);
+        assert_eq!(result.usage.output, 9, "the partial sum stays available");
     }
 
     #[test]
@@ -8681,10 +8996,8 @@ mod tests {
     /// it strips the directory, so `<dir>/pytest` classifies as `TestRunner`
     /// without needing pytest installed.
     fn stub_verifier(dir: &std::path::Path, name: &str, exit_code: i32) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\nexit {exit_code}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(&path, &format!("#!/bin/sh\nexit {exit_code}\n"));
         path.to_str().unwrap().to_string()
     }
 
@@ -8940,6 +9253,111 @@ mod tests {
                     .push(visitor.0);
             }
         }
+    }
+
+    /// Answers every call with a clone of one response.
+    struct Always(LlmResponse);
+    #[async_trait]
+    impl LlmProvider for Always {
+        async fn complete(&self, _ctx: &Context, _opts: &CompleteOpts) -> LlmResponse {
+            self.0.clone()
+        }
+    }
+
+    /// vikunja #1875: a run that a provider error ended left nothing in the
+    /// log, and the caller got an error with no message.
+    #[tokio::test]
+    async fn a_provider_error_that_ends_the_run_has_a_message_and_one_log_line() {
+        use tracing_subscriber::layer::SubscriberExt;
+        enable_tracing_callsites();
+        let silent = LlmResponse {
+            error_message: None,
+            ..LlmResponse::error("")
+        };
+        for (response, retries, expected) in [
+            (
+                LlmResponse::error("API 401: bad key"),
+                0,
+                "API 401: bad key",
+            ),
+            (
+                LlmResponse::retryable_error("API 503: busy"),
+                2,
+                "API 503: busy",
+            ),
+            (silent, 0, "gave no reason"),
+        ] {
+            let capture = EventCapture::new("daimonos::agent", "provider_error_ended_run");
+            let subscriber = tracing_subscriber::registry().with(capture.clone());
+            let guard = tracing::subscriber::set_default(subscriber);
+            let config = AgentConfig {
+                provider_retry: ProviderRetryConfig {
+                    max_attempts: retries,
+                    base_delay: std::time::Duration::ZERO,
+                    failover_models: vec![],
+                },
+                error_resume_budget: Some(1),
+                ..AgentConfig::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let result = run(
+                &Always(response),
+                shared(session_in(dir.path())),
+                vec![Message::user("hi")],
+                &config,
+            )
+            .await;
+            drop(guard);
+            assert_eq!(result.stop_reason, StopReason::Error);
+            let message = result.error_message.expect("a message");
+            assert!(message.contains(expected), "{message}");
+            assert_eq!(capture.field("error"), vec![message]);
+            assert_eq!(
+                capture.field("attempts"),
+                vec![(retries + 1).to_string()],
+                "attempts of the last request"
+            );
+        }
+    }
+
+    /// vikunja #1875: dropping old results explains an agent that reads the
+    /// same file again and again, so it must be visible in the log.
+    #[tokio::test]
+    async fn dropping_old_tool_results_is_logged() {
+        use tracing_subscriber::layer::SubscriberExt;
+        enable_tracing_callsites();
+        let capture = EventCapture::new("daimonos::agent", "old_tool_results_dropped");
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let guard = tracing::subscriber::set_default(subscriber);
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.tool_output.intra_turn_result_budget_tokens = 1;
+        cfg.tool_output.intra_turn_keep_recent_results = 1;
+        let session = shared(Session::new(dir.path().to_path_buf(), Arc::new(cfg)));
+        let mut messages = vec![Message::user("go")];
+        for id in ["a", "b", "c"] {
+            messages.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: id.into(),
+                    name: "exec".into(),
+                    input: json!({"command": "true"}),
+                }],
+            });
+            messages.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id.into(),
+                    content: "SECRET ".repeat(500),
+                    is_error: false,
+                }],
+            });
+        }
+        assert!(microcompact_agent_history(&mut messages, &session).await);
+        assert!(!microcompact_agent_history(&mut messages, &session).await);
+        drop(guard);
+        assert_eq!(capture.field("results_dropped"), vec!["2"]);
+        assert_eq!(capture.field("budget_tokens"), vec!["1"]);
     }
 
     /// vikunja #1741: the retry loop logged only *failed* attempts, so an

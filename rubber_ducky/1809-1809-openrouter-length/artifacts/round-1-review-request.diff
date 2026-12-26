@@ -1,0 +1,72 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 7074a50..684c919 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -7,6 +7,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
+ 
+ ## [Unreleased]
+ 
++### Fixed
++
++- With the `openrouter` provider, a reply cut off at the output token limit is
++  reported as `max_tokens` instead of `error` with "unknown error". Chat
++  completions marks such a reply with `finish_reason: "length"`, which was not
++  recognised, so `DAIMONOS_AGENT_AUTO_CONTINUE` never applied to it either
++  (vikunja #1809).
++
+ ## [0.2.1] - 2026-12-15
+ 
+ <!-- Corrected 2026-12-16: the two vikunja #1612 entries were originally
+diff --git a/src/providers/openrouter.rs b/src/providers/openrouter.rs
+index 3ef7fc8..6c60e99 100644
+--- a/src/providers/openrouter.rs
++++ b/src/providers/openrouter.rs
+@@ -803,7 +803,8 @@ pub(crate) fn map_finish_reason(reason: Option<&str>) -> StopReason {
+     match reason {
+         Some("stop") | Some("end_turn") => StopReason::EndTurn,
+         Some("tool_calls") => StopReason::ToolUse,
+-        Some("max_tokens") => StopReason::MaxTokens,
++        // `length` is the chat completions value; some gateways send `max_tokens`.
++        Some("length") | Some("max_tokens") => StopReason::MaxTokens,
+         Some("content_filter") | Some("refusal") => StopReason::Refusal,
+         _ => StopReason::Error,
+     }
+@@ -1877,6 +1878,7 @@ mod tests {
+         assert_eq!(map_finish_reason(Some("stop")), StopReason::EndTurn);
+         assert_eq!(map_finish_reason(Some("end_turn")), StopReason::EndTurn);
+         assert_eq!(map_finish_reason(Some("tool_calls")), StopReason::ToolUse);
++        assert_eq!(map_finish_reason(Some("length")), StopReason::MaxTokens);
+         assert_eq!(map_finish_reason(Some("max_tokens")), StopReason::MaxTokens);
+         assert_eq!(
+             map_finish_reason(Some("content_filter")),
+@@ -1888,6 +1890,18 @@ mod tests {
+ 
+     // --- StreamState (vikunja #957) ---
+ 
++    #[test]
++    fn stream_cut_off_at_the_token_limit_is_max_tokens() {
++        // Chat completions marks a cut-off reply with `length` (vikunja #1809).
++        let mut state = StreamState::default();
++        state
++            .on_chunk(&json!({"choices": [{"delta": {"content": "Half"}, "finish_reason": null}]}));
++        state.on_chunk(&json!({"choices": [{"delta": {}, "finish_reason": "length"}]}));
++        let response = state.finish();
++        assert_eq!(response.stop_reason, StopReason::MaxTokens);
++        assert_eq!(response.error_message, None);
++    }
++
+     #[test]
+     fn stream_text_deltas_accumulate_and_emit() {
+         let mut state = StreamState::default();
+diff --git a/tests/test_agent_oneshot_sessions.py b/tests/test_agent_oneshot_sessions.py
+index e769077..295c22f 100644
+--- a/tests/test_agent_oneshot_sessions.py
++++ b/tests/test_agent_oneshot_sessions.py
+@@ -526,6 +526,7 @@ def finish(reason):
+ def test_only_an_error_stop_reason_exits_non_zero(daimonos_binary, tmp_path, fake_provider):
+     cases = [
+         (finish("stop"), "end_turn", 0),
++        (finish("length"), "max_tokens", 0),
+         (finish("max_tokens"), "max_tokens", 0),
+         (finish("content_filter"), "refusal", 0),
+         (http_error(400, "bad request from the fake provider"), "error", 1),

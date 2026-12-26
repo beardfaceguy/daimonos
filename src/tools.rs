@@ -899,7 +899,7 @@ pub fn all_tools() -> Vec<ToolDef> {
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["start", "poll", "kill"]},
+                    "action": {"type": "string", "enum": ["start", "poll", "kill", "list"]},
                     "command": {"type": "string"},
                     "args": {"type": "array", "items": {"type": "string"}},
                     "cwd": {"type": "string"},
@@ -922,6 +922,11 @@ pub fn all_tools() -> Vec<ToolDef> {
                             ..Default::default()
                         }))
                     }
+                    // No pid: this is how a caller that lost one gets it back.
+                    "list" => Ok(Request::Single(Op {
+                        c: protocol::op::BG_LIST,
+                        ..Default::default()
+                    })),
                     // A pid is not optional for these: defaulting it would act on
                     // a job the caller never named.
                     "poll" | "kill" => {
@@ -1615,6 +1620,19 @@ mod tests {
                 _ => panic!("expected a single op"),
             }
         }
+    }
+
+    /// `list` exists for a caller that lost its pid, so it must not need one.
+    #[test]
+    fn background_list_needs_no_pid() {
+        let request = build_request("background", &json!({"action": "list"}))
+            .expect("registry tool")
+            .expect("list takes no other argument");
+        let Request::Single(op) = request else {
+            panic!("expected a single op");
+        };
+        assert_eq!(op.c, protocol::op::BG_LIST);
+        assert_eq!((op.n, op.s), (None, None));
     }
 
     /// A missing or unknown action must be refused, not silently dispatched as

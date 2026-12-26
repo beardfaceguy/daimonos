@@ -81,8 +81,17 @@ pub struct ToolSchema {
 /// `input_tokens` already excludes cache; OpenAI-format `prompt_tokens`
 /// *includes* it, so that parser subtracts the `prompt_tokens_details`
 /// sub-counts out of `input`.
+///
+/// `Usage::default()` is "nothing yet": the start value of a total, or a
+/// request the provider did no work for. A reply that reported nothing is
+/// [`Usage::unreported`]. The two must differ, because only the second one
+/// makes a total unknown (vikunja #1870).
 #[derive(Debug, Clone, Default)]
 pub struct Usage {
+    /// This value covers at least one provider reply that should have reported
+    /// its counts. When set, only the `*_reported` markers say whether a count
+    /// is known; a non-zero count may be a partial sum.
+    pub expected: bool,
     /// Preserve the distinction between a provider-reported zero and absent input usage.
     pub prompt_reported: bool,
     pub input: u64,
@@ -112,35 +121,119 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// The usage of a reply that should have reported its counts and did not.
+    pub fn unreported() -> Self {
+        Usage {
+            expected: true,
+            ..Usage::default()
+        }
+    }
+
+    /// `n` when it is known. With no reply covered, a non-zero count cannot
+    /// have come from a default, so it is known whatever the marker says
+    /// (vikunja #1734). Over replies, only the marker counts: `n` may be the
+    /// sum of the replies that did report it (vikunja #1870).
+    fn known(&self, reported: bool, n: u64) -> Option<u64> {
+        (reported || (!self.expected && n != 0)).then_some(n)
+    }
+
     pub fn reported_prompt_tokens(&self) -> Option<u64> {
-        let n = self.prompt_tokens();
-        (self.prompt_reported || n != 0).then_some(n)
+        self.known(self.prompt_reported, self.prompt_tokens())
     }
 
-    /// `None` when the provider reported no output count, `Some(0)` when it
-    /// reported zero. A non-zero count cannot have come from a default, so it
-    /// is reported whatever the marker says (vikunja #1734).
+    /// `None` when a reply left the output count out, `Some(0)` when every
+    /// reply reported zero.
     pub fn reported_output_tokens(&self) -> Option<u64> {
-        (self.output_reported || self.output != 0).then_some(self.output)
+        self.known(self.output_reported, self.output)
     }
 
-    /// `None` when the provider reported no cache breakdown, `Some(0)` when it
-    /// reported zero cache reads.
+    /// `None` when a reply left the cache-read count out, `Some(0)` when every
+    /// reply reported zero.
     pub fn reported_cache_read(&self) -> Option<u64> {
-        (self.cache_read_reported || self.cache_read != 0).then_some(self.cache_read)
+        self.known(self.cache_read_reported, self.cache_read)
     }
 
-    /// `None` when the provider reported no cache breakdown, `Some(0)` when it
-    /// reported zero cache writes.
+    /// `None` when a reply left the cache-write count out, `Some(0)` when every
+    /// reply reported zero.
     pub fn reported_cache_write(&self) -> Option<u64> {
-        (self.cache_write_reported || self.cache_write != 0).then_some(self.cache_write)
+        self.known(self.cache_write_reported, self.cache_write)
     }
 
-    /// The non-cached prompt tokens, or `None` when the prompt was never
-    /// reported. Distinct from [`reported_prompt_tokens`], which is the total
+    /// The non-cached prompt tokens, or `None` when a reply left the prompt
+    /// count out. Distinct from [`reported_prompt_tokens`], which is the total
     /// the prompt occupied in the context window, caches included.
+    ///
+    /// When a reply reports its prompt but not a cache count, any such tokens
+    /// are still in this number: the adapter had nothing to subtract.
+    ///
+    /// [`reported_prompt_tokens`]: Self::reported_prompt_tokens
     pub fn reported_input_tokens(&self) -> Option<u64> {
-        (self.prompt_reported || self.input != 0).then_some(self.input)
+        self.known(self.prompt_reported, self.input)
+    }
+
+    /// The names of the counts that are not known, as the result document
+    /// spells them. Empty when no reply was expected to report any.
+    pub fn unreported_counts(&self) -> Vec<&'static str> {
+        if !self.expected {
+            return Vec::new();
+        }
+        [
+            ("input_tokens", self.reported_input_tokens()),
+            ("output_tokens", self.reported_output_tokens()),
+            ("reasoning_output_tokens", self.reasoning_output),
+            ("cache_read_tokens", self.reported_cache_read()),
+            ("cache_write_tokens", self.reported_cache_write()),
+        ]
+        .into_iter()
+        .filter(|(_, count)| count.is_none())
+        .map(|(name, _)| name)
+        .collect()
+    }
+
+    /// Whether this value says nothing about any reply.
+    fn is_empty(&self) -> bool {
+        !(self.expected
+            || self.prompt_reported
+            || self.output_reported
+            || self.cache_read_reported
+            || self.cache_write_reported)
+            && self.prompt_tokens() == 0
+            && self.output == 0
+    }
+
+    /// The usage of two sets of replies together (vikunja #1870).
+    ///
+    /// A count is known only when both sides know it: the sum of the replies
+    /// that did report it is not a total. The raw counters always hold that
+    /// partial sum, for compaction and budgets. An empty side changes nothing.
+    pub fn plus(self, other: Usage) -> Usage {
+        let (left_empty, right_empty) = (self.is_empty(), other.is_empty());
+        let expected = !(left_empty && right_empty);
+        let both = |left: Option<u64>, right: Option<u64>| {
+            expected && (left_empty || left.is_some()) && (right_empty || right.is_some())
+        };
+        Usage {
+            expected,
+            prompt_reported: both(self.reported_input_tokens(), other.reported_input_tokens()),
+            input: self.input + other.input,
+            output_reported: both(
+                self.reported_output_tokens(),
+                other.reported_output_tokens(),
+            ),
+            output: self.output + other.output,
+            // The exception: this detail keeps the subtotal of the replies
+            // that reported it, and `None` survives only when none did. It is
+            // already part of `output`, and most providers never report it.
+            reasoning_output: match (self.reasoning_output, other.reasoning_output) {
+                (None, None) => None,
+                (left, right) => Some(left.unwrap_or(0) + right.unwrap_or(0)),
+            },
+            thinking_bytes: self.thinking_bytes.saturating_add(other.thinking_bytes),
+            cache_read_reported: both(self.reported_cache_read(), other.reported_cache_read()),
+            cache_read: self.cache_read + other.cache_read,
+            cache_write_reported: both(self.reported_cache_write(), other.reported_cache_write()),
+            cache_write: self.cache_write + other.cache_write,
+        }
     }
 
     /// Total tokens the prompt occupied in the model's context window — the
@@ -262,6 +355,11 @@ pub struct LlmResponse {
 }
 
 impl LlmResponse {
+    /// A failed request. Its usage is unknown unless the caller can say that
+    /// the provider did no work for it: a stream that broke off, a timeout, or
+    /// a body that did not parse may all have been charged (vikunja #1870).
+    /// See [`uncharged`](Self::uncharged) and
+    /// [`with_http_status`](Self::with_http_status).
     pub fn error(msg: impl Into<String>) -> Self {
         LlmResponse {
             content: vec![],
@@ -272,7 +370,34 @@ impl LlmResponse {
             // deliberately NOT retryable: retrying a deterministic failure just
             // burns tokens and latency.
             retryable: false,
-            usage: Usage::default(),
+            usage: Usage::unreported(),
+        }
+    }
+
+    /// The provider did no work for this request, so there is no usage to
+    /// report and none is missing.
+    pub fn uncharged(mut self) -> Self {
+        self.usage = Usage::default();
+        self
+    }
+
+    /// Classify this error by the HTTP status it came with.
+    pub fn with_http_status(self, status: u16) -> Self {
+        if status_refuses_request(status) {
+            self.uncharged()
+        } else {
+            self
+        }
+    }
+
+    /// A request that failed before any response headers arrived. Transient. A
+    /// connection that was never made carried no request, so it cost nothing.
+    pub fn send_error(prefix: &str, error: &reqwest::Error) -> Self {
+        let response = Self::retryable_error(format!("{prefix}: {error}"));
+        if error.is_connect() {
+            response.uncharged()
+        } else {
+            response
         }
     }
 
@@ -282,6 +407,27 @@ impl LlmResponse {
             context_overflow: true,
             ..Self::error(msg)
         }
+    }
+
+    /// Turn a reply that the provider did not complete into an error. The usage
+    /// stays, because the attempt may have been charged (#1870).
+    ///
+    /// A retryable reply keeps no content, as when the connection was lost. The
+    /// loop sends the request again, and with partial text in the history the
+    /// next reply would only continue it, so the final text would lose its
+    /// start (vikunja #1880).
+    ///
+    /// Any other reply is the last one. Of that, the text stays. A tool call
+    /// may be cut off, and a provider can refuse reasoning that comes back
+    /// without its signature.
+    pub fn into_incomplete(mut self, msg: impl Into<String>, retryable: bool) -> Self {
+        self.content.retain(|block| {
+            !retryable && matches!(block, ContentBlock::Text(text) if !text.trim().is_empty())
+        });
+        self.stop_reason = StopReason::Error;
+        self.error_message = Some(msg.into());
+        self.retryable = retryable;
+        self
     }
 
     /// An error response classified as transient — safe to retry (#1240).
@@ -405,6 +551,16 @@ pub async fn with_deadline<T>(
 /// — would only mask the bug.
 pub fn is_retryable_status(status: u16) -> bool {
     matches!(status, 408 | 429) || (500..600).contains(&status)
+}
+
+/// Whether an HTTP status means the provider turned the request away before it
+/// did any work, so nothing can have been charged (vikunja #1870).
+///
+/// That is a redirect or a 4xx, and the two overload statuses 503 and 529. The
+/// rest may follow work that was charged: 408, 502, 504 and Cloudflare's 52x
+/// report a lost or slow upstream, and a 500 can happen part way through.
+pub fn status_refuses_request(status: u16) -> bool {
+    ((300..500).contains(&status) && status != 408) || matches!(status, 503 | 529)
 }
 
 /// Classify a mid-stream SSE read failure and build the provider error response
@@ -1044,21 +1200,28 @@ pub async fn controlled_send(
     };
     let http = match http {
         Ok(h) => h,
-        Err(e) => return LlmResponse::error(e),
+        Err(e) => return LlmResponse::error(e).uncharged(),
     };
     let client = match controlled_client(req) {
         Ok(c) => c,
-        Err(e) => return LlmResponse::error(e),
+        Err(e) => return LlmResponse::error(e).uncharged(),
     };
     let body = match serde_json::to_string(&http.body) {
         Ok(b) => b,
-        Err(e) => return LlmResponse::error(format!("controlled body serialize failed: {e}")),
+        Err(e) => {
+            return LlmResponse::error(format!("controlled body serialize failed: {e}")).uncharged()
+        }
     };
     let user_agent = controlled_user_agent();
     let max_attempts = req.request_retries.saturating_add(1);
-    let mut last = LlmResponse::error("controlled request made no attempt");
+    let mut last = LlmResponse::error("controlled request made no attempt").uncharged();
+    // The usage of the attempts before the current one. The agent loop sees
+    // one completion, so it has to carry what an earlier attempt may have
+    // cost (vikunja #1870).
+    let mut earlier = Usage::default();
     for attempt in 0..max_attempts {
         obs.retry_index = attempt;
+        earlier = earlier.plus(std::mem::take(&mut last.usage));
         // Every attempt is observable (FR-04 req 10). The audit record (WP08)
         // consumes the sequence; here we only emit a non-sensitive count.
         tracing::debug!(
@@ -1108,6 +1271,9 @@ pub async fn controlled_send(
                     http_status: None,
                 });
                 last = LlmResponse::retryable_error(msg);
+                if e.is_connect() {
+                    last = last.uncharged();
+                }
                 continue;
             }
         };
@@ -1122,28 +1288,38 @@ pub async fn controlled_send(
         if status.is_redirection() {
             // No redirect is followed and the body is never re-sent to another
             // host; a 3xx is a terminal endpoint error (FR-04 req 12).
-            return LlmResponse::error(format!(
+            let error = LlmResponse::error(format!(
                 "controlled endpoint error: unexpected redirect {status}"
-            ));
+            ))
+            .with_http_status(status.as_u16());
+            return controlled_result(error, earlier);
         }
         if status.is_success() {
-            return controlled_decode(spec, &resp.text().await.unwrap_or_default(), &spec.model);
+            let body = resp.text().await.unwrap_or_default();
+            return controlled_result(controlled_decode(spec, &body, &spec.model), earlier);
         }
         let full = format!("controlled endpoint error: API {status}");
         if is_retryable_status(status.as_u16()) {
-            last = LlmResponse::retryable_error(full);
+            last = LlmResponse::retryable_error(full).with_http_status(status.as_u16());
             continue;
         }
-        return LlmResponse::error(full);
+        let error = LlmResponse::error(full).with_http_status(status.as_u16());
+        return controlled_result(error, earlier);
     }
-    // The controlled transport owns the EXACT attempt count (FR-04 req 10):
-    // the caller's `request_retries` are the sole retry authority, consumed
-    // inside this loop. Hand back a terminal (non-retryable) error so the
-    // agent loop adds no hidden retry or error-resume of its own on top
-    // (AC-04.3). Intermediate `last` values stay retryable only to drive this
-    // local loop.
-    last.retryable = false;
-    last
+    controlled_result(last, earlier)
+}
+
+/// The one response the agent loop sees for a controlled completion.
+///
+/// The controlled transport owns the EXACT attempt count (FR-04 req 10): the
+/// caller's `request_retries` are the sole retry authority. Hand back a
+/// terminal (non-retryable) response so the agent loop adds no hidden retry or
+/// error-resume of its own on top (AC-04.3). That includes a 200 whose reply
+/// was not complete (vikunja #1875).
+fn controlled_result(mut response: LlmResponse, earlier: Usage) -> LlmResponse {
+    response.retryable = false;
+    response.usage = earlier.plus(response.usage);
+    response
 }
 
 /// Decode a successful controlled response body into an [`LlmResponse`] using
@@ -1486,6 +1662,77 @@ mod tests {
         assert!(d.idle < d.first_event);
     }
 
+    /// vikunja #1870: a failed request leaves the totals unknown, unless the
+    /// provider clearly did no work for it.
+    #[test]
+    fn a_failed_request_has_unknown_usage_unless_it_was_refused() {
+        for error in [
+            LlmResponse::error("parse error"),
+            LlmResponse::retryable_error("stream error"),
+            LlmResponse::context_overflow_error("too long"),
+        ] {
+            assert!(error.usage.expected);
+            assert!(!error.uncharged().usage.expected);
+        }
+        for status in [302, 400, 401, 404, 413, 429, 503, 529] {
+            let error = LlmResponse::error("x").with_http_status(status);
+            assert!(!error.usage.expected, "{status} did no work");
+        }
+        for status in [200, 408, 500, 502, 504, 520, 524] {
+            let error = LlmResponse::error("x").with_http_status(status);
+            assert!(error.usage.expected, "{status} may have been charged");
+        }
+    }
+
+    #[test]
+    fn unreported_counts_names_what_a_reply_left_out() {
+        assert!(Usage::default().unreported_counts().is_empty());
+        assert_eq!(
+            Usage::unreported().unreported_counts(),
+            [
+                "input_tokens",
+                "output_tokens",
+                "reasoning_output_tokens",
+                "cache_read_tokens",
+                "cache_write_tokens"
+            ]
+        );
+        let zeros = Usage {
+            prompt_reported: true,
+            output_reported: true,
+            reasoning_output: Some(0),
+            cache_read_reported: true,
+            ..Usage::unreported()
+        };
+        assert_eq!(zeros.unreported_counts(), ["cache_write_tokens"]);
+    }
+
+    /// A connection that was never made sent no request. One that closed after
+    /// the request was sent may have been charged.
+    #[tokio::test]
+    async fn a_failed_connection_cost_nothing_and_a_lost_reply_may_have() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0u8; 1024]).await;
+            // Dropping the socket and the listener ends both.
+        });
+        let send = || {
+            reqwest::Client::new()
+                .post(format!("http://{address}"))
+                .body("x")
+                .send()
+        };
+        let lost = LlmResponse::send_error("network error", &send().await.unwrap_err());
+        server.await.unwrap();
+        let refused = LlmResponse::send_error("network error", &send().await.unwrap_err());
+        assert!(lost.retryable && refused.retryable);
+        assert!(lost.usage.expected, "{:?}", lost.error_message);
+        assert!(!refused.usage.expected, "{:?}", refused.error_message);
+    }
+
     #[test]
     fn http_status_classifies_transient_versus_fatal_provider_failures() {
         // Transient: rate limits, overload, gateway and upstream faults.
@@ -1669,6 +1916,7 @@ mod tests {
         // Canonical semantics: input is non-cached; cached tokens still
         // occupy the window, so prompt_tokens() counts all three.
         let u = Usage {
+            expected: true,
             prompt_reported: true,
             input: 100,
             output_reported: true,
@@ -2084,6 +2332,77 @@ mod controlled_transport_tests {
         .await;
         assert!(resp.error_message.is_some());
         assert_eq!(count.load(Ordering::SeqCst), 3);
+    }
+
+    /// vikunja #1875: an incomplete reply is transient elsewhere. Here the
+    /// caller's `request_retries` stay the only retries.
+    #[tokio::test]
+    async fn controlled_incomplete_reply_is_explained_and_not_retryable() {
+        let messages = r#"{"content":[{"type":"text","text":"Half"}]}"#;
+        let chat = r#"{"choices":[{"message":{"content":"Half"}}]}"#;
+        for (wire, body) in [(Wire::Messages, messages), (Wire::Chat, chat)] {
+            let (base, _request) =
+                mock_http_server("200 OK", "application/json", body.into()).await;
+            let spec = ControlledModelSpec {
+                wire,
+                ..messages_spec(base)
+            };
+            let resp = controlled_send(
+                &spec,
+                &ControlledRequest::default(),
+                "K",
+                &ctx_with_tool(),
+                &mut Default::default(),
+            )
+            .await;
+            assert_eq!(resp.stop_reason, StopReason::Error);
+            let message = resp.error_message.expect("a message");
+            assert!(message.contains("without a"), "{message}");
+            assert!(!resp.retryable);
+        }
+    }
+
+    /// vikunja #1870: the loop sees one completion, so its usage must show
+    /// that an earlier attempt may have been charged.
+    #[tokio::test]
+    async fn controlled_retry_keeps_a_lost_attempt_in_the_usage() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (first_status, expected) in [("502 Bad Gateway", None), ("503 Busy", Some(9))] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let body = r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn",
+                "usage":{"input_tokens":4,"output_tokens":9}}"#;
+            tokio::spawn(async move {
+                for (status, body) in [(first_status, "{}"), ("200 OK", body)] {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let _ = socket.read(&mut [0u8; 65536]).await;
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(reply.as_bytes()).await.unwrap();
+                }
+            });
+            let resp = controlled_send(
+                &messages_spec(base),
+                &ControlledRequest {
+                    request_retries: 1,
+                    ..ControlledRequest::default()
+                },
+                "K",
+                &ctx_with_tool(),
+                &mut Default::default(),
+            )
+            .await;
+            assert_eq!(resp.error_message, None, "{first_status}");
+            assert_eq!(resp.usage.output, 9, "{first_status}");
+            assert_eq!(
+                resp.usage.reported_output_tokens(),
+                expected,
+                "{first_status}"
+            );
+        }
     }
 
     // AC-04.4: a 307 is an endpoint error; it is not followed and no other host

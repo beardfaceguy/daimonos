@@ -661,14 +661,18 @@ fn note_retired_descendants(resp: &mut serde_json::Value, retired: bool) {
 }
 
 #[cfg(unix)]
-fn exit_signal(status: &std::process::ExitStatus) -> Option<String> {
+fn signal_number(status: &std::process::ExitStatus) -> Option<i32> {
     use std::os::unix::process::ExitStatusExt;
-    status.signal().map(|signal| signal.to_string())
+    status.signal()
 }
 
 #[cfg(not(unix))]
-fn exit_signal(_status: &std::process::ExitStatus) -> Option<String> {
+fn signal_number(_status: &std::process::ExitStatus) -> Option<i32> {
     None
+}
+
+fn exit_signal(status: &std::process::ExitStatus) -> Option<String> {
+    signal_number(status).map(|signal| signal.to_string())
 }
 
 pub async fn bg(session: &mut Session, op: &Op) -> Response {
@@ -704,6 +708,11 @@ pub async fn bg(session: &mut Session, op: &Op) -> Response {
         &session.cfg.process,
         &format!("bg-{pid}"),
         session.cfg.tool_output.save_full_output,
+        crate::managed_process::Invocation::bounded(
+            &cmd,
+            &args,
+            session.cfg.process.background_command_max_chars,
+        ),
     ) {
         Ok(process) => process,
         Err(e) => return Response::err(5, &format!("spawn: {e}")),
@@ -719,6 +728,53 @@ pub async fn bg(session: &mut Session, op: &Op) -> Response {
         data["log"] = json!(path.to_string_lossy());
     }
     Response::ok(data)
+}
+
+/// List this session's background jobs (vikunja #1752).
+///
+/// `poll` and `kill` need the pid that `start` returned. This is the way back
+/// to a job for an agent that lost it, for example to context compaction. Jobs
+/// belong to one session and end with it, so another session's are not here.
+///
+/// It must not change the jobs. It therefore reads the status with
+/// `peek_status`: `try_wait` settles an ended child, and settling kills the
+/// descendants that the job left running. `poll` still collects the result.
+pub fn bg_list(session: &mut Session) -> Response {
+    let mut processes: Vec<_> = session.bg_processes.iter_mut().collect();
+    processes.sort_unstable_by_key(|(pid, _)| **pid);
+    let jobs: Vec<_> = processes
+        .into_iter()
+        .map(|(pid, process)| {
+            let mut job = json!({ "pid": pid, "command": process.invocation.command });
+            if !process.invocation.args.is_empty() {
+                job["args"] = json!(process.invocation.args);
+            }
+            if process.invocation.truncated {
+                job["command_truncated"] = json!(true);
+            }
+            match process.child.peek_status() {
+                Ok(None) => job["running"] = json!(true),
+                Ok(Some(status)) => {
+                    job["running"] = json!(false);
+                    if let Some(code) = status.code() {
+                        job["exit"] = json!(code);
+                    } else if let Some(signal) = signal_number(&status) {
+                        job["signal"] = json!(signal);
+                    }
+                }
+                // Unknown is neither running nor ended, so say that.
+                Err(e) => {
+                    job["running"] = serde_json::Value::Null;
+                    job["error"] = json!(format!("status unavailable: {e}"));
+                }
+            }
+            if let Some(path) = &process.output_path {
+                job["log"] = json!(path.to_string_lossy());
+            }
+            job
+        })
+        .collect();
+    Response::ok(json!({ "jobs": jobs }))
 }
 
 pub async fn poll(session: &mut Session, op: &Op) -> Response {
@@ -1087,6 +1143,25 @@ mod tests {
         assert_eq!(merged.get("ONLY_KV"), Some(&"x".to_string()));
     }
 
+    /// Wait until a child has written a whole line to a file. The shell creates
+    /// the file before it writes, so a file that exists can still be empty
+    /// (vikunja #1865). The callers' children keep that gap open on purpose.
+    async fn wait_for_line(path: &std::path::Path) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            if text.ends_with('\n') {
+                return text;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never wrote a line to {}: {text:?}",
+                path.display()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     /// Regression for vikunja #244: `bg()` previously iterated only
     /// `session.env` and silently dropped per-call `op.kv`, producing
     /// inconsistent behavior vs `exec()`.
@@ -1103,7 +1178,10 @@ mod tests {
             &Op {
                 c: 9,
                 s: Some("sh".into()),
-                a: Some(vec!["-c".into(), "echo $BG_KV_VAR > out.txt".into()]),
+                a: Some(vec![
+                    "-c".into(),
+                    ": > out.txt; sleep 0.1; echo $BG_KV_VAR > out.txt".into(),
+                ]),
                 q: Some(dir.path().to_string_lossy().into()),
                 kv: Some(kv),
                 ..Op::default()
@@ -1115,21 +1193,7 @@ mod tests {
         let log_path = std::env::temp_dir().join(format!("daimonos_bg_{}.log", pid));
 
         let out_file = dir.path().join("out.txt");
-        let mut appeared = false;
-        for _ in 0..100 {
-            if out_file.exists() {
-                appeared = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(
-            appeared,
-            "bg subprocess never wrote out.txt within 2s (likely never ran or env not propagated)"
-        );
-
-        let written =
-            std::fs::read_to_string(&out_file).expect("bg subprocess should have created out.txt");
+        let written = wait_for_line(&out_file).await;
         assert_eq!(
             written.trim(),
             "kv_value",
@@ -1628,6 +1692,146 @@ mod tests {
         );
     }
 
+    async fn start_job(session: &mut Session, command: &str, args: &[&str]) -> u64 {
+        let started = bg(
+            session,
+            &Op {
+                c: crate::protocol::op::BG,
+                s: Some(command.into()),
+                a: Some(args.iter().map(|arg| arg.to_string()).collect()),
+                ..Op::default()
+            },
+        )
+        .await;
+        assert!(started.ok, "{started:?}");
+        started.d.unwrap()["pid"].as_u64().unwrap()
+    }
+
+    fn listed_jobs(session: &mut Session) -> Vec<serde_json::Value> {
+        let listed = bg_list(session);
+        assert!(listed.ok, "{listed:?}");
+        listed.d.unwrap()["jobs"].as_array().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn bg_list_shows_each_job_as_it_was_started_in_pid_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.process.artifact_directory = Some(dir.path().join("logs").display().to_string());
+        cfg.process.background_command_max_chars = 12;
+        let mut session = Session::new(dir.path().to_path_buf(), Arc::new(cfg));
+        assert!(listed_jobs(&mut session).is_empty());
+
+        let first = start_job(&mut session, "sleep", &["30"]).await;
+        let second = start_job(&mut session, "sh", &["-c", "sleep 30; echo a long tail"]).await;
+        let jobs = listed_jobs(&mut session);
+        assert_eq!(jobs.len(), 2, "{jobs:?}");
+
+        assert_eq!(jobs[0]["pid"], first);
+        assert_eq!(jobs[0]["command"], "sleep");
+        assert_eq!(jobs[0]["args"], json!(["30"]));
+        assert_eq!(jobs[0]["running"], true);
+        assert!(jobs[0].get("command_truncated").is_none(), "{jobs:?}");
+        assert!(std::path::Path::new(jobs[0]["log"].as_str().unwrap()).exists());
+
+        assert_eq!(jobs[1]["pid"], second);
+        assert_eq!(
+            jobs[1]["args"],
+            json!(["-c", "sleep "]),
+            "cut to 12 characters"
+        );
+        assert_eq!(jobs[1]["command_truncated"], true);
+        session.shutdown_processes().await;
+        assert!(listed_jobs(&mut session).is_empty());
+    }
+
+    /// No-spill (ADR-021, FR-11): no file is written, so none is named.
+    #[tokio::test]
+    async fn bg_list_names_no_log_under_no_spill() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.tool_output.save_full_output = false;
+        let mut session = Session::new(dir.path().to_path_buf(), Arc::new(cfg));
+        start_job(&mut session, "sleep", &["30"]).await;
+        let jobs = listed_jobs(&mut session);
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0].get("log").is_none(), "{jobs:?}");
+        session.shutdown_processes().await;
+    }
+
+    /// If something else reaped a job, its state is unknown. The listing must
+    /// say so and not guess that the job runs or ended.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bg_list_reports_an_unreadable_status_as_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.process.artifact_directory = Some(dir.path().join("logs").display().to_string());
+        let mut session = Session::new(dir.path().to_path_buf(), Arc::new(cfg));
+        let script = "echo $$ > pid.tmp; mv pid.tmp pid";
+        start_job(&mut session, "sh", &["-c", script]).await;
+
+        let pid_file = dir.path().join("pid");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !pid_file.exists() {
+            assert!(std::time::Instant::now() < deadline, "the job never ran");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let os_pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: the pid is this process's own child, and a null status
+        // pointer is allowed.
+        assert_eq!(
+            unsafe { libc::waitpid(os_pid, std::ptr::null_mut(), 0) },
+            os_pid
+        );
+
+        let jobs = listed_jobs(&mut session);
+        assert!(jobs[0]["running"].is_null(), "{jobs:?}");
+        assert!(jobs[0]["error"].is_string(), "{jobs:?}");
+        assert!(jobs[0].get("exit").is_none(), "{jobs:?}");
+    }
+
+    /// A listing must not settle an ended job, because settling kills what the
+    /// job left running. The descendant proves that it lives by acting after
+    /// the listing: a signal probe also finds a killed process that nothing
+    /// has reaped yet.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bg_list_does_not_kill_what_an_ended_job_left_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.process.artifact_directory = Some(dir.path().join("logs").display().to_string());
+        let mut session = Session::new(dir.path().to_path_buf(), Arc::new(cfg));
+        let (go, alive) = (dir.path().join("go"), dir.path().join("alive"));
+        // The descendant waits for `go`, which this test writes after a listing
+        // has shown the job as ended.
+        let script = format!(
+            "(while [ ! -e '{}' ]; do sleep 0.05; done; touch '{}') & exit 0",
+            go.display(),
+            alive.display()
+        );
+        start_job(&mut session, "sh", &["-c", &script]).await;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while listed_jobs(&mut session)[0]["running"] != false {
+            assert!(std::time::Instant::now() < deadline, "the job never ended");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        std::fs::write(&go, "").unwrap();
+        while !alive.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the listing killed the descendant"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        session.shutdown_processes().await;
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn session_shutdown_retires_background_descendants() {
@@ -1638,7 +1842,7 @@ mod tests {
         let mut session = Session::new(dir.path().to_path_buf(), Arc::new(cfg));
         let pid_file = dir.path().join("child.pid");
         let command = format!(
-            "sh -c 'sleep 30 & echo $! > \"{}\"; wait'",
+            "sh -c 'sleep 30 & : > \"{0}\"; sleep 0.1; echo $! > \"{0}\"; wait'",
             pid_file.display()
         );
         assert!(
@@ -1653,16 +1857,7 @@ mod tests {
             .await
             .ok
         );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !pid_file.exists() {
-            assert!(std::time::Instant::now() < deadline);
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let child_pid: i32 = std::fs::read_to_string(&pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        let child_pid: i32 = wait_for_line(&pid_file).await.trim().parse().unwrap();
         session.shutdown_processes().await;
         assert!(session.bg_processes.is_empty());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);

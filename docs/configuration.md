@@ -309,12 +309,22 @@ gateway's model IDs are never in it, and `DAIMONOS_AGENT_COMPACTION=on` then
 fails at startup unless you set `DAIMONOS_AGENT_CONTEXT_WINDOW` by hand. With
 `openrouter` the window comes from the gateway's own catalogue and needs no
 manual value. Prompt caching via `DAIMONOS_AGENT_PROMPT_CACHE` also applies to
-Anthropic models through `openrouter`.
+Claude models through `openrouter`, under the gateway's own names too: the model
+is recognised with or without a vendor prefix, as in `claude-sonnet-5.6` or
+`some-gateway/claude-sonnet-5.6`. The gateway must accept `cache_control` on
+content blocks, and a marker does not guarantee a cache hit.
 
 Set `DAIMONOS_AGENT_BASE_URL` to the prefix the dialect expects. OpenAI-compatible
 APIs are usually rooted at a path ending in `/v1`, because the adapter appends
 `/chat/completions` and `/models` to it. The `anthropic` adapter instead appends
 `/v1/messages` itself, so its base URL must not already end in `/v1`.
+
+Every streaming request through `openrouter` carries
+`stream_options: {"include_usage": true}`, because some gateways report token
+counts for a stream only on request. OpenRouter ignores the field and always
+reports them. There is no setting to turn it off, so the endpoint must accept
+this field. If a gateway still reports no counts, the `--output json` document
+has `null` for them, not `0`.
 
 ### Controlled model transport (`--model-profile`)
 
@@ -520,10 +530,15 @@ explicit ephemeral cache breakpoint:
 - Anthropic marks the final tool definition, caching the stable tool-schema
   prefix.
 - OpenRouter marks the final cacheable content block in the latest conversation
-  message for `anthropic/*` models. The explicit marker keeps OpenRouter's
-  normal upstream routing; Daimonos does not use the top-level cache option that
-  restricts routing to direct Anthropic. Other OpenRouter model families are
-  left unchanged.
+  message for Claude models: the part of the model ID after the last `/` starts
+  with `claude-`, or the ID starts with `anthropic/`. This covers other gateways
+  reached through `DAIMONOS_AGENT_BASE_URL`, whatever vendor prefix they use.
+  The explicit marker keeps OpenRouter's normal upstream routing; Daimonos does
+  not use the top-level cache option that restricts routing to direct Anthropic.
+  Other model families are left unchanged. For those, Daimonos logs one warning
+  per run (`prompt_cache_model_not_marked`, on stderr by default), because the
+  setting then has no effect on the request. The provider may still cache
+  automatically.
 - Native OpenAI ignores this setting because its prefix caching is automatic.
 
 The first request can pay a cache-write premium. Repeated requests with the
@@ -617,6 +632,7 @@ default_find_max = 20
 | `exec_stream_chunk_bytes` | `8192` (8 KB) | Read size for live foreground-exec updates sent to ACP clients |
 | `extra_path` | *(none)* | Additional directories to prepend to `PATH` for exec/bg commands |
 | `max_background_processes` | `16` | Maximum running or stopping background processes owned by one session |
+| `background_command_max_chars` | `500` | Maximum characters kept of one background job's command and arguments, which identify it in a `background` list. The job itself always gets them all |
 | `termination_grace_ms` | `2000` | Grace between TERM and KILL for an owned process group |
 | `output_memory_bytes` | `1048576` (1 MiB) | Maximum bytes retained in memory per stdout/stderr stream while reading |
 | `artifact_max_bytes` | `104857600` (100 MiB) | Maximum bytes retained in one private background-output artifact |
@@ -677,7 +693,7 @@ other metadata.
 | `max_bytes` | `51200` | Maximum UTF-8 bytes in one model-visible text result |
 | `max_lines` | `2000` | Maximum lines in one model-visible text result |
 | `retention_days` | `7` | Delete older managed files during subsequent writes |
-| `intra_turn_result_budget_tokens` | `40000` | Approximate newest-first budget for prior successful results |
+| `intra_turn_result_budget_tokens` | `40000` | Approximate newest-first budget for prior successful results. Each time older results are dropped, the log has an `old_tool_results_dropped` warning |
 | `intra_turn_keep_recent_results` | `5` | Most-recent successful results always preserved |
 | `old_argument_max_chars` | `2000` | Threshold for truncating old edit/write string arguments |
 | `save_full_output` | `true` | Save a full copy and emit a saved-file pointer for bounded output. `false` (CLI `--no-output-spill`, ADR-021/FR-11) bounds in place with paging/narrowing guidance and no spill file or pointer. |

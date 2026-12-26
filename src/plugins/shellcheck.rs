@@ -265,15 +265,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn truncated_json_is_never_reported_clean() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("shellcheck");
-        std::fs::write(
+        crate::test_support::write_executable(
             &fake,
             "#!/bin/sh\n/usr/bin/python3 -c 'print(\"[\" + \" \" * 1000 + \"]\")'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         std::fs::write(dir.path().join("test.sh"), "echo ok\n").unwrap();
         let mut env = HashMap::new();
         env.insert("PATH".into(), dir.path().display().to_string());
@@ -292,8 +289,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(result.output.get("error").is_some());
-        assert!(result.output.get("clean").is_none());
+        assert!(result.output.get("error").is_some(), "{}", result.output);
+        assert!(result.output.get("clean").is_none(), "{}", result.output);
     }
 
     #[tokio::test]

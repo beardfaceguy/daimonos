@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex as StdMutex;
 
 use async_trait::async_trait;
@@ -17,6 +18,9 @@ pub struct OpenRouterProvider {
     base_url: String,
     client: reqwest::Client,
     prompt_cache: bool,
+    /// Set once the user was told that a model gets no cache marker, so a tool
+    /// loop reports it one time and not on each request.
+    unmarked_model_reported: AtomicBool,
     request_trace: super::request_trace::RequestTrace,
     /// Bounded HTTP/SSE deadlines (#1107).
     timeouts: super::ProviderTimeouts,
@@ -43,6 +47,7 @@ impl OpenRouterProvider {
             base_url,
             client,
             prompt_cache: false,
+            unmarked_model_reported: AtomicBool::new(false),
             request_trace: super::request_trace::RequestTrace::from_env(),
             timeouts,
             catalog: StdMutex::new(HashMap::new()),
@@ -88,13 +93,15 @@ impl OpenRouterProvider {
 
     fn request_body(&self, ctx: &Context, opts: &CompleteOpts, stream: bool) -> Value {
         let mut messages = messages_to_wire(ctx.system.as_deref(), &ctx.messages);
-        if self.prompt_cache && supports_explicit_prompt_cache(&opts.model) {
-            apply_prompt_cache(&mut messages);
+        if self.prompt_cache {
+            if supports_explicit_prompt_cache(&opts.model) {
+                apply_prompt_cache(&mut messages);
+            } else {
+                self.report_unmarked_model(&opts.model);
+            }
         }
         let tools = tools_to_wire(&ctx.tools);
 
-        // No `stream_options`: OpenRouter deprecated `include_usage` (usage
-        // is now always included in the final SSE chunk automatically).
         let mut body = json!({
             "model": opts.model,
             "messages": messages,
@@ -109,6 +116,13 @@ impl OpenRouterProvider {
             "stream": stream,
         });
 
+        if stream {
+            // OpenRouter ignores this and always streams usage, but this adapter
+            // also serves other gateways, and some follow the OpenAI rule: no
+            // usage in a stream unless requested (vikunja #1814). OpenAI allows
+            // the field only when `stream` is true.
+            body["stream_options"] = json!({"include_usage": true});
+        }
         if let Some(t) = opts.temperature {
             body["temperature"] = json!(t);
         }
@@ -116,6 +130,22 @@ impl OpenRouterProvider {
             body["tools"] = json!(tools);
         }
         body
+    }
+
+    /// Tell the user, once per adapter, that caching is on but this model gets
+    /// no marker (vikunja #1813). Some upstreams cache without a marker, so
+    /// this does not claim that nothing is cached.
+    fn report_unmarked_model(&self, model: &str) {
+        if self.unmarked_model_reported.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        tracing::warn!(
+            target: "daimonos::providers::openrouter",
+            event = "prompt_cache_model_not_marked",
+            model,
+            "DAIMONOS_AGENT_PROMPT_CACHE is on, but no cache marker is sent for this model; \
+             only Claude models are marked. The provider may still cache automatically."
+        );
     }
 
     pub fn with_prompt_cache(mut self, enabled: bool) -> Self {
@@ -178,15 +208,16 @@ impl LlmProvider for OpenRouterProvider {
         };
         let resp = match sent {
             Ok(r) => r,
-            Err(e) => {
-                return LlmResponse::retryable_error(format!("openrouter request failed: {e}"))
-            }
+            Err(e) => return LlmResponse::send_error("openrouter request failed", &e),
         };
 
         let status = resp.status();
         let resp_body: Value = match resp.json().await {
             Ok(v) => v,
-            Err(e) => return LlmResponse::error(format!("openrouter response parse: {e}")),
+            Err(e) => {
+                return LlmResponse::error(format!("openrouter response parse: {e}"))
+                    .with_http_status(status.as_u16())
+            }
         };
 
         if !status.is_success() {
@@ -196,13 +227,13 @@ impl LlmProvider for OpenRouterProvider {
                 .to_string();
             let full = format!("openrouter {status}: {msg}");
             if is_context_overflow_error(&msg) {
-                return LlmResponse::context_overflow_error(full);
+                return LlmResponse::context_overflow_error(full).with_http_status(status.as_u16());
             }
             // #1240: transient upstream failure, classified provider-side.
             if super::is_retryable_status(status.as_u16()) {
-                return LlmResponse::retryable_error(full);
+                return LlmResponse::retryable_error(full).with_http_status(status.as_u16());
             }
-            return LlmResponse::error(full);
+            return LlmResponse::error(full).with_http_status(status.as_u16());
         }
 
         parse_response(&resp_body)
@@ -237,9 +268,7 @@ impl LlmProvider for OpenRouterProvider {
         };
         let resp = match sent {
             Ok(r) => r,
-            Err(e) => {
-                return LlmResponse::retryable_error(format!("openrouter request failed: {e}"))
-            }
+            Err(e) => return LlmResponse::send_error("openrouter request failed", &e),
         };
 
         let status = resp.status();
@@ -247,13 +276,13 @@ impl LlmProvider for OpenRouterProvider {
             let body_text = resp.text().await.unwrap_or_default();
             let full = format!("openrouter {status}: {body_text}");
             if is_context_overflow_error(&body_text) {
-                return LlmResponse::context_overflow_error(full);
+                return LlmResponse::context_overflow_error(full).with_http_status(status.as_u16());
             }
             // #1240: transient upstream failure, classified provider-side.
             if super::is_retryable_status(status.as_u16()) {
-                return LlmResponse::retryable_error(full);
+                return LlmResponse::retryable_error(full).with_http_status(status.as_u16());
             }
-            return LlmResponse::error(full);
+            return LlmResponse::error(full).with_http_status(status.as_u16());
         }
 
         let mut events = resp.bytes_stream().eventsource();
@@ -336,6 +365,8 @@ struct StreamState {
     reasoning_details: Vec<Value>,
     tool_calls: Vec<PartialToolCall>,
     finish_reason: Option<String>,
+    /// An error the gateway reported inside the stream (vikunja #1875).
+    error: Value,
     usage: Value,
 }
 
@@ -352,8 +383,11 @@ impl StreamState {
         }
 
         let choice = &chunk["choices"][0];
-        if let Some(fr) = choice["finish_reason"].as_str() {
+        if let Some(fr) = finish_reason_of(choice) {
             self.finish_reason = Some(fr.to_string());
+        }
+        if let Some(error) = in_band_error(chunk) {
+            self.error = error.clone();
         }
 
         let delta = &choice["delta"];
@@ -413,14 +447,15 @@ impl StreamState {
         }
         let stop_reason = map_finish_reason(self.finish_reason.as_deref());
         let usage = parse_usage(&self.usage);
-        LlmResponse {
+        let response = LlmResponse {
             retryable: false,
             content,
             stop_reason,
             error_message: None,
             context_overflow: false,
             usage,
-        }
+        };
+        explain_error(response, self.finish_reason.as_deref(), &self.error)
     }
 }
 
@@ -588,9 +623,13 @@ fn apply_prompt_cache(messages: &mut [Value]) {
 }
 
 fn supports_explicit_prompt_cache(model: &str) -> bool {
-    // Conservative initial scope: this wire extension is documented for
-    // Anthropic-compatible requests. Widen only with provider-backed tests.
-    model.starts_with("anthropic/")
+    // Match the model, not the vendor prefix: `anthropic/` is OpenRouter's
+    // naming, and other gateways serve `claude-sonnet-5.6` or
+    // `some-gateway/claude-sonnet-5.6` (vikunja #1813). Not every model is
+    // marked, because a strict OpenAI-compatible server can reject the unknown
+    // field. Widen to other families only with provider-backed tests.
+    let name = model.rsplit('/').next().unwrap_or(model);
+    name.starts_with("claude-") || model.starts_with("anthropic/")
 }
 
 // --- WP07 controlled Chat Completions wire (ADR-025, FR-04 requirements 1-13) ---
@@ -752,7 +791,7 @@ fn reasoning_blocks(thinking: &str, details: Vec<Value>) -> Vec<ContentBlock> {
 /// Parse an OpenRouter (OpenAI-format) response body into our neutral types.
 pub(crate) fn parse_response(body: &Value) -> LlmResponse {
     let choice = &body["choices"][0];
-    let finish_reason = choice["finish_reason"].as_str();
+    let finish_reason = finish_reason_of(choice);
     let stop_reason = map_finish_reason(finish_reason);
 
     let usage = parse_usage(&body["usage"]);
@@ -789,13 +828,76 @@ pub(crate) fn parse_response(body: &Value) -> LlmResponse {
             .to_string()
     });
 
-    LlmResponse {
+    let response = LlmResponse {
         retryable: false,
         content,
         stop_reason,
         error_message,
         context_overflow: false,
         usage,
+    };
+    explain_error(
+        response,
+        finish_reason,
+        in_band_error(body).unwrap_or(&Value::Null),
+    )
+}
+
+/// The reason a choice gives for its end. Empty means the same as absent.
+fn finish_reason_of(choice: &Value) -> Option<&str> {
+    choice["finish_reason"]
+        .as_str()
+        .filter(|reason| !reason.is_empty())
+}
+
+/// The error inside a reply or a stream chunk. A gateway puts it there when it
+/// already sent `200 OK`:
+/// <https://openrouter.ai/docs/api_reference/errors-and-debugging>
+fn in_band_error(body: &Value) -> Option<&Value> {
+    [&body["error"], &body["choices"][0]["error"]]
+        .into_iter()
+        .find(|error| !error.is_null())
+}
+
+/// Give a reply that ended with an error its message, and say whether the same
+/// request may succeed (vikunja #1875). A reply with any other end is complete,
+/// so it is returned as it is.
+fn explain_error(response: LlmResponse, finish_reason: Option<&str>, error: &Value) -> LlmResponse {
+    if response.stop_reason != StopReason::Error {
+        return response;
+    }
+    if !error.is_null() {
+        let detail = error["message"]
+            .as_str()
+            .or(error.as_str())
+            .unwrap_or("no details");
+        // The code is an HTTP status. Without one, the request was accepted
+        // and then failed, which is a fault of the upstream.
+        let status = match &error["code"] {
+            Value::String(code) => code.parse().ok(),
+            code => code.as_u64().and_then(|code| u16::try_from(code).ok()),
+        };
+        let context_overflow = is_context_overflow_error(detail);
+        let retryable = !context_overflow && status.is_none_or(super::is_retryable_status);
+        let status = status.map(|code| format!(" {code}")).unwrap_or_default();
+        return LlmResponse {
+            context_overflow,
+            ..response.into_incomplete(
+                format!("openrouter error{status} inside the reply: {detail}"),
+                retryable,
+            )
+        };
+    }
+    match finish_reason {
+        None => response.into_incomplete("openrouter reply ended without a finish reason", true),
+        // The upstream failed part way and gave no details.
+        Some("error") => {
+            response.into_incomplete("openrouter reply ended with finish reason \"error\"", true)
+        }
+        Some(unknown) => response.into_incomplete(
+            format!("openrouter reply ended with an unknown finish reason: {unknown:?}"),
+            false,
+        ),
     }
 }
 
@@ -803,7 +905,8 @@ pub(crate) fn map_finish_reason(reason: Option<&str>) -> StopReason {
     match reason {
         Some("stop") | Some("end_turn") => StopReason::EndTurn,
         Some("tool_calls") => StopReason::ToolUse,
-        Some("max_tokens") => StopReason::MaxTokens,
+        // `length` is the chat completions value; some gateways send `max_tokens`.
+        Some("length") | Some("max_tokens") => StopReason::MaxTokens,
         Some("content_filter") | Some("refusal") => StopReason::Refusal,
         _ => StopReason::Error,
     }
@@ -822,6 +925,7 @@ fn parse_usage(usage: &Value) -> Usage {
     let cache_read = details["cached_tokens"].as_u64().unwrap_or(0);
     let cache_write = details["cache_write_tokens"].as_u64().unwrap_or(0);
     Usage {
+        expected: true,
         prompt_reported: usage["prompt_tokens"].is_u64(),
         input: prompt
             .saturating_sub(cache_read)
@@ -1233,6 +1337,79 @@ mod tests {
         assert_eq!(response.stop_reason, StopReason::EndTurn);
         let request = captured.await.unwrap();
         assert!(!request.contains("\"cache_control\""));
+    }
+
+    /// vikunja #1813: gateways other than OpenRouter do not use its
+    /// `anthropic/` prefix. Returns the raw HTTP request that was sent.
+    async fn cached_request_for(model: &str, streaming: bool) -> String {
+        let usage = json!({"prompt_tokens": 10, "completion_tokens": 2});
+        let (content_type, reply) = if streaming {
+            let terminal = json!({
+                "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": usage
+            });
+            (
+                "text/event-stream",
+                format!("data: {terminal}\n\ndata: [DONE]\n\n"),
+            )
+        } else {
+            let response = json!({
+                "choices": [{
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }],
+                "usage": usage
+            });
+            ("application/json", response.to_string())
+        };
+        let (base_url, captured) = mock_http_server("200 OK", content_type, reply).await;
+        let provider = OpenRouterProvider::new("key".into(), base_url)
+            .unwrap()
+            .with_prompt_cache(true);
+        let ctx = Context {
+            messages: vec![Message::user("inspect")],
+            system: Some("system".into()),
+            tools: vec![],
+            stable_prefix_len: 0,
+        };
+        let options = CompleteOpts {
+            model: model.into(),
+            ..CompleteOpts::default()
+        };
+        let response = if streaming {
+            provider.stream(&ctx, &options, &mut |_| {}).await
+        } else {
+            provider.complete(&ctx, &options).await
+        };
+        assert_eq!(response.stop_reason, StopReason::EndTurn);
+        captured.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn prompt_cache_marks_claude_models_under_any_gateway_name() {
+        for model in [
+            "anthropic/claude-opus-4.8",
+            "claude-sonnet-5.6",
+            "anthropic/claude-sonnet-5-6",
+            "some-gateway/claude-sonnet-5.6",
+        ] {
+            for streaming in [false, true] {
+                let request = cached_request_for(model, streaming).await;
+                assert_eq!(
+                    request.matches("\"cache_control\"").count(),
+                    1,
+                    "{model}, streaming: {streaming}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn prompt_cache_ignores_claude_outside_the_model_name() {
+        for model in ["claude-gateway/gpt-5", "vendor/not-claude-5", "claudette"] {
+            let request = cached_request_for(model, false).await;
+            assert!(!request.contains("\"cache_control\""), "{model}");
+        }
     }
 
     #[test]
@@ -1870,6 +2047,109 @@ mod tests {
         assert_eq!(resp.usage.cache_write, 0);
     }
 
+    // --- replies that did not finish (vikunja #1875) ---
+
+    /// Stream `chunks` and return the response.
+    fn streamed(chunks: &[Value]) -> LlmResponse {
+        let mut state = StreamState::default();
+        for chunk in chunks {
+            state.on_chunk(chunk);
+        }
+        state.finish()
+    }
+
+    fn partial_text() -> Value {
+        json!({"choices": [{"delta": {"content": "Half"}, "finish_reason": null}]})
+    }
+
+    #[test]
+    fn a_stream_without_a_finish_reason_is_a_transient_error_with_a_message() {
+        let half_a_call = json!({"choices": [{"delta": {"tool_calls": [{
+            "index": 0, "id": "c1", "function": {"name": "exec", "arguments": "{\"comm"}
+        }]}}]});
+        let empty_reason = json!({"choices": [{"delta": {}, "finish_reason": ""}]});
+        for chunks in [
+            vec![partial_text(), half_a_call],
+            vec![partial_text(), empty_reason],
+        ] {
+            let response = streamed(&chunks);
+            assert_eq!(response.stop_reason, StopReason::Error);
+            let message = response.error_message.expect("a message");
+            assert!(message.contains("without a finish reason"), "{message}");
+            assert!(response.retryable);
+            // The request is sent again, so nothing of this reply may stay in
+            // the history: the next reply would only continue it (#1880).
+            assert!(response.content.is_empty());
+            // The provider may charge for it (#1870).
+            assert_eq!(response.usage.reported_output_tokens(), None);
+            assert!(response.usage.expected);
+        }
+    }
+
+    #[test]
+    fn an_empty_finish_reason_does_not_replace_a_real_one() {
+        let stop = json!({"choices": [{"delta": {}, "finish_reason": "stop"}]});
+        let empty = json!({"choices": [{"delta": {}, "finish_reason": ""}]});
+        let response = streamed(&[partial_text(), stop, empty]);
+        assert_eq!(response.stop_reason, StopReason::EndTurn);
+        assert_eq!(response.error_message, None);
+    }
+
+    #[test]
+    fn an_unknown_finish_reason_is_named_and_not_retried() {
+        let chunk = json!({"choices": [{"delta": {}, "finish_reason": "new_reason"}]});
+        let body = json!({"choices": [{"message": {"content": "Half"},
+                                       "finish_reason": "new_reason"}]});
+        for response in [streamed(&[partial_text(), chunk]), parse_response(&body)] {
+            assert_eq!(response.stop_reason, StopReason::Error);
+            let message = response.error_message.expect("a message");
+            assert!(message.contains("new_reason"), "{message}");
+            assert!(
+                !response.retryable,
+                "the same request gives the same reason"
+            );
+            assert!(matches!(&response.content[..], [ContentBlock::Text(t)] if t == "Half"));
+        }
+    }
+
+    /// The gateway sent `200 OK` before the failure, so it reports it in the
+    /// body: https://openrouter.ai/docs/api_reference/errors-and-debugging
+    #[test]
+    fn an_error_inside_a_reply_is_reported_and_classified_by_its_code() {
+        for (code, retryable) in [
+            (json!(502), true),
+            (json!(429), true),
+            (json!("529"), true),
+            (json!("server_error"), true),
+            (Value::Null, true),
+            (json!(400), false),
+            (json!(402), false),
+        ] {
+            let error = json!({"code": code, "message": "Provider disconnected"});
+            let replies = [
+                streamed(&[
+                    partial_text(),
+                    json!({"error": error, "choices": [{"delta": {"content": ""},
+                                                       "finish_reason": "error"}]}),
+                ]),
+                streamed(&[partial_text(), json!({"error": error})]),
+                parse_response(&json!({"id": "gen-1", "error": error})),
+                parse_response(&json!({"choices": [{
+                    "message": {"content": "Half"}, "finish_reason": "error", "error": error}]})),
+            ];
+            for response in replies {
+                assert_eq!(response.stop_reason, StopReason::Error);
+                let message = response.error_message.expect("a message");
+                assert!(message.contains("Provider disconnected"), "{message}");
+                assert_eq!(response.retryable, retryable, "code {code}");
+                assert!(!response.context_overflow);
+            }
+        }
+        let overflow = streamed(&[json!({"error": {"code": 400,
+            "message": "This model's maximum context length is 10 tokens."}})]);
+        assert!(overflow.context_overflow && !overflow.retryable);
+    }
+
     // --- map_finish_reason ---
 
     #[test]
@@ -1877,6 +2157,7 @@ mod tests {
         assert_eq!(map_finish_reason(Some("stop")), StopReason::EndTurn);
         assert_eq!(map_finish_reason(Some("end_turn")), StopReason::EndTurn);
         assert_eq!(map_finish_reason(Some("tool_calls")), StopReason::ToolUse);
+        assert_eq!(map_finish_reason(Some("length")), StopReason::MaxTokens);
         assert_eq!(map_finish_reason(Some("max_tokens")), StopReason::MaxTokens);
         assert_eq!(
             map_finish_reason(Some("content_filter")),
@@ -1887,6 +2168,18 @@ mod tests {
     }
 
     // --- StreamState (vikunja #957) ---
+
+    #[test]
+    fn stream_cut_off_at_the_token_limit_is_max_tokens() {
+        // Chat completions marks a cut-off reply with `length` (vikunja #1809).
+        let mut state = StreamState::default();
+        state
+            .on_chunk(&json!({"choices": [{"delta": {"content": "Half"}, "finish_reason": null}]}));
+        state.on_chunk(&json!({"choices": [{"delta": {}, "finish_reason": "length"}]}));
+        let response = state.finish();
+        assert_eq!(response.stop_reason, StopReason::MaxTokens);
+        assert_eq!(response.error_message, None);
+    }
 
     #[test]
     fn stream_text_deltas_accumulate_and_emit() {
@@ -1978,6 +2271,52 @@ mod tests {
             matches!(&resp.content[0], ContentBlock::ToolCall { name, .. } if name == "read_file")
         );
         assert!(matches!(&resp.content[1], ContentBlock::ToolCall { name, .. } if name == "exec"));
+    }
+
+    /// vikunja #1814: some gateways stream usage only when asked to.
+    #[test]
+    fn streaming_request_asks_for_usage() {
+        let provider = OpenRouterProvider::new("k".into(), "http://unused".into()).unwrap();
+        let opts = reasoning_opts(ThinkingLevel::Off);
+        let body = provider.request_body(&reasoning_ctx(), &opts, true);
+        assert_eq!(body["stream_options"], json!({"include_usage": true}));
+    }
+
+    /// The OpenAI API rejects `stream_options` when `stream` is false.
+    #[test]
+    fn non_streaming_request_has_no_stream_options() {
+        let provider = OpenRouterProvider::new("k".into(), "http://unused".into()).unwrap();
+        let opts = reasoning_opts(ThinkingLevel::Off);
+        let body = provider.request_body(&reasoning_ctx(), &opts, false);
+        assert_eq!(body["stream"], false);
+        assert!(body.get("stream_options").is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_reads_usage_from_a_final_chunk_without_choices() {
+        let chunks = [
+            json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": null}], "usage": null}),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": null}),
+            json!({"choices": [], "usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 9,
+                "prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 5}
+            }}),
+        ];
+        let mut sse: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+        sse.push_str("data: [DONE]\n\n");
+        let (base_url, _) = mock_http_server("200 OK", "text/event-stream", sse).await;
+        let provider = OpenRouterProvider::new("k".into(), base_url).unwrap();
+
+        let opts = reasoning_opts(ThinkingLevel::Off);
+        let resp = provider.stream(&reasoning_ctx(), &opts, &mut |_| {}).await;
+
+        assert_eq!(resp.stop_reason, StopReason::EndTurn);
+        assert!(resp.usage.prompt_reported && resp.usage.output_reported);
+        assert_eq!(resp.usage.input, 15);
+        assert_eq!(resp.usage.cache_read, 100);
+        assert_eq!(resp.usage.cache_write, 5);
+        assert_eq!(resp.usage.output, 9);
     }
 
     #[test]

@@ -27,6 +27,10 @@ jobs:
       matrix:
         # Linux release binaries inherit the build image's glibc. Keep these on
         # 24.04 until a newer minimum is chosen on purpose.
+        #
+        # No macOS builds for now (vikunja #1818): every later job needs all
+        # builds, and GitHub cancels a macOS job when it has no free runner.
+        # Keep this list, server.json, and the registry step below in step.
         include:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
@@ -37,12 +41,6 @@ jobs:
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-24.04
             artifact: daimonos-x86_64-linux-musl
-          - target: aarch64-apple-darwin
-            runner: macos-latest
-            artifact: daimonos-aarch64-macos
-          - target: x86_64-apple-darwin
-            runner: macos-latest
-            artifact: daimonos-x86_64-macos
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -71,8 +69,14 @@ jobs:
               ;;
           esac
 
+      # `--version` reports this commit (vikunja #1764). The search covers the
+      # targets that this runner cannot execute.
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        env:
+          DAIMONOS_SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          cargo build --release --target ${{ matrix.target }}
+          grep -qaF "$DAIMONOS_SOURCE_COMMIT" target/${{ matrix.target }}/release/daimonos
 
       - name: Package binary
         run: |
@@ -168,6 +172,7 @@ jobs:
           tar xzf daimonos-x86_64-linux.tar.gz
           chmod +x daimonos
           ./daimonos --help
+          ./daimonos --version | grep -Fx "source_commit $GITHUB_SHA"
 
       - name: MCP smoke test
         run: |
@@ -264,9 +269,7 @@ jobs:
           bundles = {
               'daimonos-x86_64-linux.mcpb': 0,
               'daimonos-aarch64-linux.mcpb': 1,
-              'daimonos-aarch64-macos.mcpb': 2,
-              'daimonos-x86_64-macos.mcpb': 3,
-              'daimonos-x86_64-linux-musl.mcpb': 4,
+              'daimonos-x86_64-linux-musl.mcpb': 2,
           }
 
           with open('server.json') as f:

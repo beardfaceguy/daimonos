@@ -61,15 +61,16 @@ curl -L https://github.com/beardfaceguy/daimonos/releases/latest/download/daimon
 sudo mv daimonos /usr/local/bin/
 ```
 
-**macOS:**
+**macOS** (0.2.1 is the last release with macOS binaries; for a newer version,
+build from source):
 
 ```bash
 # Apple Silicon (M1/M2/M3/M4)
-curl -L https://github.com/beardfaceguy/daimonos/releases/latest/download/daimonos-aarch64-macos.tar.gz | tar xz
+curl -L https://github.com/beardfaceguy/daimonos/releases/download/v0.2.1/daimonos-aarch64-macos.tar.gz | tar xz
 sudo mv daimonos /usr/local/bin/
 
 # Intel Mac
-curl -L https://github.com/beardfaceguy/daimonos/releases/latest/download/daimonos-x86_64-macos.tar.gz | tar xz
+curl -L https://github.com/beardfaceguy/daimonos/releases/download/v0.2.1/daimonos-x86_64-macos.tar.gz | tar xz
 sudo mv daimonos /usr/local/bin/
 ```
 
@@ -104,6 +105,19 @@ tested against:
 ```bash
 cargo install --path . --force --locked
 ```
+
+To build for this machine's own CPU and install to `/usr/local/bin` in one step:
+
+```bash
+scripts/install-native.sh
+```
+
+It builds with `target-cpu=native`, full link-time optimization and one codegen
+unit, so the build is slower and the binary may crash on another CPU. If a
+Konzern checkout with a `konzern.toml` sits beside this repository, it also
+replaces the binary Konzern runs and updates its pinned checksum. If it needs
+`sudo`, it asks for the password before the build starts. See
+`scripts/install-native.sh --help` for the settings.
 
 You should see:
 

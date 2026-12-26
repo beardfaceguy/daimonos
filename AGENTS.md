@@ -39,8 +39,8 @@ cargo, docker, snapshots, and workspace introspection.
 >
 > Confinement is opt-in: `--confine-paths` restricts filesystem access to a
 > fixed root and `--confine-root <PATH>` sets it (passing a root also enables
-> confinement), while `--read-only` prohibits every workspace mutation. All are
-> global flags, default off — see
+> confinement), while `--workspace-read-only` prohibits every workspace
+> mutation. All are global flags, default off — see
 > [ADR-022](docs/adr/022-shared-filesystem-authority.md). Do not assume any of
 > them is in effect.
 
@@ -166,6 +166,7 @@ daimonos/
 ├── INSTALL.md                     # Install paths and packaging
 ├── CONTRIBUTING.md, SECURITY.md, CHANGELOG.md, CODEOWNERS
 ├── Cargo.toml                     # Rust manifest (edition 2021)
+├── build.rs                       # Embeds the source commit for `--version` (#1764)
 ├── rust-toolchain.toml            # Pinned toolchain
 ├── daimonos.default.toml          # Reference config with all tunable values
 ├── Dockerfile                     # Container image (also used by Glama)
@@ -197,7 +198,9 @@ daimonos/
 │   ├── summary.md                 # Compaction summary prompt
 │   ├── kgl_hint.md                # KGL orientation nudge
 │   └── tool_descriptions.toml     # Top-level tool descriptions
-├── scripts/cursor-review.sh
+├── scripts/
+│   ├── cursor-review.sh
+│   └── install-native.sh          # Build for this CPU, install, re-pin Konzern (#1822)
 ├── benchmarks/                    # Token/runtime benchmark harness
 │   ├── bench-agent.sh, bench-cursor.sh   # per-runtime runners
 │   ├── analyze.py, summarize.py          # cross-run analysis + per-run table
@@ -280,6 +283,7 @@ daimonos/
     ├── tool_runner.rs             # ToolPlugin trait, registry, repair loop
     ├── script.rs                  # Starlark interpreter: execute_script + tool bindings
     ├── config.rs                  # TOML config loading, tool registration
+    ├── test_support.rs            # Helpers shared by unit tests (test builds only)
     ├── prompts.rs                 # Externalized model-facing prompts + overrides
     ├── paths.rs                   # Shared process-level path resolution
     ├── verbosity.rs               # Per-session output verbosity level
@@ -293,7 +297,7 @@ daimonos/
     │   ├── mod.rs                 # Opcode dispatcher; also handles find(7),
     │   │                          #   env_set(16), env_get(17), session(18)
     │   ├── file_ops.rs            # 0-6: read, write, patch, ls, stat, glob, grep
-    │   ├── exec_ops.rs            # 8-11: exec, bg, poll, kill
+    │   ├── exec_ops.rs            # 8-11, 28: exec, bg, poll, kill, bg_list
     │   ├── exec_filter.rs         # Semantic exec output filters (test, build, install, lint)
     │   ├── snap_ops.rs            # 12-13, 25-26: snap, restore, snap_list, snap_delete
     │   ├── diff_ops.rs            # 14: diff (in-process structured diffing)
@@ -496,6 +500,11 @@ indexing, and config loading, plus the agent harness: the agent loop, ACP
 engine, providers, compaction, safety gates, and the MCP bridge. All filesystem
 tests use `tempfile` crates for isolation.
 
+A test that writes a script and then runs it must use
+`test_support::write_executable`, not `std::fs::write`. With `std::fs::write`, a
+child that another test forks at that moment makes the run fail with "Text file
+busy" (#1817).
+
 ```bash
 cargo test
 ```
@@ -513,6 +522,9 @@ pip install -r tests/requirements.txt
 
 # Run
 python3 -m pytest tests/ -v
+
+# Faster: four test files at a time, as CI does
+python3 -m pytest tests/ -n 4 --dist loadfile
 ```
 
 The `daimonos` pytest fixture (`tests/conftest.py`) builds the binary once per
@@ -525,7 +537,7 @@ and `send_raw()` methods.
 ```bash
 # --- MCP mode (stdio, for editor integration) ---
 # mcp.json entry:
-# { "daimonos": { "command": "/path/to/daimonos", "args": ["mcp", "-w", "/path/to/workspace"] } }
+# { "daimonos": { "command": "/path/to/daimonos", "args": ["-w", "/path/to/workspace", "mcp"] } }
 
 # --- Daemon mode (direct opcode protocol) ---
 ./target/release/daimonos --workspace /path/to/workspace --debug daemon
@@ -563,7 +575,7 @@ CI releases on a merge to `master` that changes the version (Vikunja #1622).
   and `tests/test_release_version.py` runs that check on each PR.
 - **A PR that keeps the version releases nothing.** Its changes ship with the
   next version change. Put their changelog entries under `## [Unreleased]`.
-- **`release.yml`** builds five targets, tests the binary, creates the GitHub
+- **`release.yml`** builds three Linux targets, tests the binary, creates the GitHub
   Release, and publishes to the MCP Registry.
 - **If the release run fails,** the tag exists without a release, and later
   merges do not try again. The job `Release on merge` fails when the release

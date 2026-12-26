@@ -1381,6 +1381,7 @@ mod tests {
                     error_message: None,
                     context_overflow: false,
                     usage: Usage {
+                        expected: true,
                         prompt_reported: true,
                         input: 100,
                         output_reported: true,
@@ -1853,6 +1854,7 @@ mod tests {
                         error_message: None,
                         context_overflow: false,
                         usage: Usage {
+                            expected: true,
                             prompt_reported: true,
                             input: 10,
                             output_reported: true,
@@ -2044,6 +2046,7 @@ mod tests {
             error_message: None,
             context_overflow: false,
             usage: Usage {
+                expected: true,
                 prompt_reported: true,
                 input: 100,
                 output_reported: true,

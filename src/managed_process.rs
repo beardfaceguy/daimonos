@@ -145,6 +145,35 @@ async fn terminate_groups(groups: &[i32], grace: Duration) {
     signal(kill_signal());
 }
 
+/// The exit status of the child `pid`, without reaping it. `None` while it runs.
+#[cfg(unix)]
+fn peek_exit(pid: i32) -> io::Result<Option<ExitStatus>> {
+    use std::os::unix::process::ExitStatusExt;
+    let id = libc::id_t::try_from(pid).map_err(io::Error::other)?;
+    // SAFETY: all-zero bytes are a valid `siginfo_t`, a plain C struct.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: `info` is live and writable for the duration of the call.
+    if unsafe { libc::waitid(libc::P_PID, id, &mut info, options) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `waitid` succeeded, so `info` holds either child-exit data or,
+    // for a child that still runs, the zeros from above.
+    let (ended_pid, status) = unsafe { (info.si_pid(), info.si_status()) };
+    if ended_pid == 0 {
+        return Ok(None);
+    }
+    // Rebuild the wait status that `ExitStatus` wraps: an exit code in the
+    // second byte, or a signal number with 0x80 added for a core dump.
+    let raw = match info.si_code {
+        libc::CLD_EXITED => (status & 0xff) << 8,
+        libc::CLD_KILLED => status,
+        libc::CLD_DUMPED => status | 0x80,
+        code => return Err(io::Error::other(format!("unexpected si_code {code}"))),
+    };
+    Ok(Some(ExitStatus::from_raw(raw)))
+}
+
 /// A spawned child whose Unix process group remains owned until settlement.
 pub struct ManagedChild {
     child: Child,
@@ -195,6 +224,23 @@ impl ManagedChild {
             self.settle_group();
         }
         Ok(status)
+    }
+
+    /// Read the exit status and change nothing (vikunja #1752).
+    ///
+    /// [`Self::try_wait`] is wrong for a caller that only looks: it settles an
+    /// ended child, which kills the descendants still in its group. Tokio's own
+    /// `try_wait` is wrong too. It reaps the child, which frees the process id,
+    /// while `process_group` keeps the number until settlement signals it. By
+    /// then the number can belong to an unrelated group. `WNOWAIT` leaves the
+    /// ended child in place, so the number stays reserved.
+    pub fn peek_status(&mut self) -> io::Result<Option<ExitStatus>> {
+        #[cfg(unix)]
+        if let Some(pid) = self.process_group {
+            return peek_exit(pid);
+        }
+        // Already settled: the child is reaped, and tokio kept its status.
+        self.child.try_wait()
     }
 
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
@@ -334,9 +380,48 @@ impl Drop for ManagedChild {
     }
 }
 
+/// The command and arguments that started a job, kept to identify it later.
+///
+/// They stay separate, as `background start` got them. One joined string would
+/// need quoting to show where each argument ends.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Invocation {
+    pub command: String,
+    pub args: Vec<String>,
+    /// The original was longer than the configured limit.
+    pub truncated: bool,
+}
+
+impl Invocation {
+    /// Keep at most `max_chars` characters. Each argument costs one more than
+    /// its length, so a long list of empty arguments is bounded too.
+    pub fn bounded(command: &str, args: &[String], max_chars: usize) -> Self {
+        let mut kept = Self {
+            command: command.chars().take(max_chars).collect(),
+            args: Vec::new(),
+            truncated: false,
+        };
+        kept.truncated = kept.command.len() < command.len();
+        let mut left = max_chars - kept.command.chars().count();
+        for arg in args {
+            if left == 0 {
+                kept.truncated = true;
+                break;
+            }
+            left -= 1;
+            let text: String = arg.chars().take(left).collect();
+            left -= text.chars().count();
+            kept.truncated |= text.len() < arg.len();
+            kept.args.push(text);
+        }
+        kept
+    }
+}
+
 /// Long-lived background child plus its bounded output-drain tasks.
 pub struct ManagedBackground {
     pub child: ManagedChild,
+    pub invocation: Invocation,
     /// Artifact file the output was drained to. `None` under no-spill
     /// (ADR-021, FR-11), where output is held in [`ManagedBackground::buffer`]
     /// and no file is written or advertised.
@@ -353,6 +438,7 @@ impl ManagedBackground {
         cfg: &ProcessConfig,
         label: &str,
         save_full_output: bool,
+        invocation: Invocation,
     ) -> io::Result<Self> {
         // No-spill (ADR-021, FR-11): when the caller opted out of saved copies,
         // capture the child's output in a bounded in-memory buffer instead of a
@@ -412,6 +498,7 @@ impl ManagedBackground {
         };
         Ok(Self {
             child,
+            invocation,
             output_path,
             buffer,
             drains,
@@ -1093,6 +1180,95 @@ mod tests {
         let error = create_artifact(&cfg, "bg").unwrap_err();
         assert!(error.to_string().contains("must not be a symlink"));
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn an_invocation_within_the_limit_is_kept_whole() {
+        let args = strings(&["-c", "echo 'a  b'", ""]);
+        assert_eq!(
+            Invocation::bounded("sh", &args, 100),
+            Invocation {
+                command: "sh".into(),
+                args,
+                truncated: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_long_invocation_is_cut_at_the_limit_and_says_so() {
+        let cut = Invocation::bounded("sh", &strings(&["-c", "ééééé", "last"]), 8);
+        assert_eq!((cut.command.as_str(), cut.truncated), ("sh", true));
+        assert_eq!(cut.args, strings(&["-c", "éé"]));
+
+        let cut = Invocation::bounded("a-long-command", &strings(&["x"]), 6);
+        assert_eq!((cut.command.as_str(), cut.truncated), ("a-long", true));
+        assert!(cut.args.is_empty());
+
+        let cut = Invocation::bounded("x", &vec![String::new(); 1000], 10);
+        assert_eq!((cut.args.len(), cut.truncated), (9, true));
+    }
+
+    /// Peek until the child has ended.
+    #[cfg(unix)]
+    async fn peek_until_ended(child: &mut ManagedChild) -> ExitStatus {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = child.peek_status().unwrap() {
+                return status;
+            }
+            assert!(std::time::Instant::now() < deadline, "child never ended");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The owned group is signalled by number when the child settles, which can
+    /// be long after a peek. If a peek reaped the child, the kernel could give
+    /// that number to an unrelated process in between, and settling would kill
+    /// it. So the ended child must still hold its number after a peek.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn peek_status_keeps_the_process_id_of_an_ended_child_reserved() {
+        let mut child = ManagedChild::spawn(&mut Command::new("true")).unwrap();
+        let pid = child.process_group.unwrap();
+        // SAFETY: signal 0 only checks that the process id is in use.
+        let in_use = || unsafe { libc::kill(pid, 0) } == 0;
+
+        assert!(peek_until_ended(&mut child).await.success());
+        assert!(in_use(), "peek_status reaped the child");
+
+        assert!(child.try_wait().unwrap().unwrap().success());
+        assert!(!in_use(), "try_wait must still reap the child");
+        // After that the answer comes from the settled child.
+        assert!(child.peek_status().unwrap().unwrap().success());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn peek_status_reports_the_same_status_as_try_wait() {
+        for script in [
+            "exit 0",
+            "exit 3",
+            "exit 255",
+            "kill -KILL $$",
+            "kill -ABRT $$",
+        ] {
+            let mut child = ManagedChild::spawn(Command::new("sh").args(["-c", script])).unwrap();
+            let peeked = peek_until_ended(&mut child).await;
+            let settled = child.try_wait().unwrap().unwrap();
+            assert_eq!(peeked, settled, "{script}");
+        }
+    }
+
+    #[tokio::test]
+    async fn peek_status_of_a_running_child_is_none() {
+        let mut child = ManagedChild::spawn(Command::new("sleep").arg("30")).unwrap();
+        assert_eq!(child.peek_status().unwrap(), None);
+        child.terminate(Duration::from_millis(20)).await.unwrap();
     }
 
     /// The /proc parse is the fragile half of the #1612 probe, and a zombie

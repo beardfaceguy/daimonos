@@ -33,6 +33,7 @@ to retrieve the full registry with argument schemas.
 | 16 | env_set | key, value | {ok} |
 | 17 | env_get | key | {value} |
 | 18 | session | workspace? | {id, cwd, env} |
+| 28 | bg_list | (none) | {jobs[{pid, command, args?, command_truncated?, running, exit?, signal?, error?, log?}]} |
 | 255 | schema | op? | {registry or single op schema} |
 
 ## Request Format

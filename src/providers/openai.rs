@@ -58,7 +58,10 @@ impl OpenAiProvider {
             .iter()
             .flat_map(|message| &message.content)
             .any(|block| matches!(block, ContentBlock::Image { .. }))
-            .then(|| LlmResponse::error("native OpenAI provider does not support image input"))
+            .then(|| {
+                LlmResponse::error("native OpenAI provider does not support image input")
+                    .uncharged()
+            })
     }
 }
 
@@ -117,14 +120,15 @@ impl LlmProvider for OpenAiProvider {
             };
         let response = match sent {
             Ok(response) => response,
-            Err(error) => {
-                return LlmResponse::retryable_error(format!("openai request failed: {error}"))
-            }
+            Err(error) => return LlmResponse::send_error("openai request failed", &error),
         };
         let status = response.status();
         let body: Value = match response.json().await {
             Ok(body) => body,
-            Err(error) => return LlmResponse::error(format!("openai response parse: {error}")),
+            Err(error) => {
+                return LlmResponse::error(format!("openai response parse: {error}"))
+                    .with_http_status(status.as_u16())
+            }
         };
         if !status.is_success() {
             return error_response(status.as_u16(), &body);
@@ -160,9 +164,7 @@ impl LlmProvider for OpenAiProvider {
             };
         let response = match sent {
             Ok(response) => response,
-            Err(error) => {
-                return LlmResponse::retryable_error(format!("openai request failed: {error}"))
-            }
+            Err(error) => return LlmResponse::send_error("openai request failed", &error),
         };
         let status = response.status();
         if !status.is_success() {
@@ -564,6 +566,7 @@ fn parse_usage(usage: &Value) -> Usage {
     let reasoning_output = usage["output_tokens_details"]["reasoning_tokens"].as_u64();
     let input = total_input.saturating_sub(cache_read);
     Usage {
+        expected: true,
         prompt_reported: usage["input_tokens"].is_u64(),
         input,
         output_reported: usage["output_tokens"].is_u64(),
@@ -590,7 +593,7 @@ fn response_error_message(body: &Value) -> String {
 fn error_response(status: u16, body: &Value) -> LlmResponse {
     let message = body["error"]["message"].as_str().unwrap_or("unknown error");
     let full = format!("openai {status}: {}", bounded(message, 500));
-    if is_context_overflow_error(message) {
+    let response = if is_context_overflow_error(message) {
         LlmResponse::context_overflow_error(full)
     } else if super::is_retryable_status(status) {
         // #1240: transient upstream failure, classified provider-side so core
@@ -598,7 +601,8 @@ fn error_response(status: u16, body: &Value) -> LlmResponse {
         LlmResponse::retryable_error(full)
     } else {
         LlmResponse::error(full)
-    }
+    };
+    response.with_http_status(status)
 }
 
 fn bounded(value: &str, cap: usize) -> String {
@@ -723,7 +727,8 @@ impl StreamState {
         if let Some(response) = self.terminal.take() {
             return response;
         }
-        LlmResponse::error("openai stream ended before terminal response")
+        // The stream broke off, so the same request may succeed (#1875).
+        LlmResponse::retryable_error("openai stream ended before terminal response")
     }
 }
 
@@ -1385,6 +1390,17 @@ mod tests {
     fn numeric_stream_error_code_is_preserved() {
         let event = json!({"type":"response.error","error":{"code":429}});
         assert_eq!(stream_error_message(&event), "provider error code 429");
+    }
+
+    /// vikunja #1875.
+    #[test]
+    fn a_stream_that_breaks_off_is_transient() {
+        let mut state = StreamState::new("gpt-5.6-sol".into());
+        state.on_event(&json!({"type":"response.output_text.delta","delta":"Half"}));
+        let response = state.finish();
+        assert_eq!(response.stop_reason, StopReason::Error);
+        assert!(response.error_message.is_some());
+        assert!(response.retryable);
     }
 
     #[test]
