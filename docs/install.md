@@ -115,7 +115,8 @@ scripts/install-native.sh
 It builds with `target-cpu=native`, full link-time optimization and one codegen
 unit, so the build is slower and the binary may crash on another CPU. If a
 Konzern checkout with a `konzern.toml` sits beside this repository, it also
-replaces the binary Konzern runs and updates its pinned checksum. See
+replaces the binary Konzern runs and updates its pinned checksum. If it needs
+`sudo`, it asks for the password before the build starts. See
 `scripts/install-native.sh --help` for the settings.
 
 You should see:
