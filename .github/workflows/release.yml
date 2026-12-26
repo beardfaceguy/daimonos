@@ -69,8 +69,14 @@ jobs:
               ;;
           esac
 
+      # `--version` reports this commit (vikunja #1764). The search covers the
+      # targets that this runner cannot execute.
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        env:
+          DAIMONOS_SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          cargo build --release --target ${{ matrix.target }}
+          grep -qaF "$DAIMONOS_SOURCE_COMMIT" target/${{ matrix.target }}/release/daimonos
 
       - name: Package binary
         run: |
@@ -166,6 +172,7 @@ jobs:
           tar xzf daimonos-x86_64-linux.tar.gz
           chmod +x daimonos
           ./daimonos --help
+          ./daimonos --version | grep -Fx "source_commit $GITHUB_SHA"
 
       - name: MCP smoke test
         run: |

@@ -14,6 +14,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   same time instead of one after another. The same tools are offered as before.
   A machine with no spare CPU gains little (vikunja #1836).
 
+### Fixed
+
+- `daimonos --version` reports the commit the binary was built from. Every
+  published binary up to 0.2.3 reported `source_commit unknown`, because no
+  release build set the value. A build from a Git checkout now reports its
+  commit too, with `-dirty` if a file that goes into the binary had an
+  uncommitted change. A build without Git metadata still reports `unknown`
+  (vikunja #1764).
+
 ## [0.2.3] - 2026-12-24
 
 ### Added

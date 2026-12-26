@@ -208,7 +208,14 @@ docker run --rm --pull=never --network none "daimonos-local:$rev" --version
 
 After CLI syntax validation, `--version` prints identity and exits without starting even a selected subcommand. Invalid syntax still returns exit 2.
 
-The OCI labels `org.opencontainers.image.version` and `org.opencontainers.image.revision` describe the executable. The MCP `serverInfo.version` still reports the package version. The tool contract has its own version. A native build without a supplied commit reports `source_commit unknown`; it does not query the runtime workspace.
+The OCI labels `org.opencontainers.image.version` and `org.opencontainers.image.revision` describe the executable. The MCP `serverInfo.version` still reports the package version. The tool contract has its own version. `source_commit` is fixed when the binary is built; `--version` does not query the runtime workspace:
+
+- A release or container build reports the commit it was built from. The build fails if the binary does not contain it.
+- A native build from a Git checkout reports its commit. `-dirty` after the commit means that a file that goes into the binary had an uncommitted change: `src`, `prompts`, `daimonos.default.toml`, `build.rs`, `Cargo.toml`, `Cargo.lock`, or `rust-toolchain.toml`.
+- A build without Git metadata, such as from a source archive, reports `unknown`.
+- To supply the commit yourself, set `DAIMONOS_SOURCE_COMMIT` to the full commit ID for the build.
+
+Releases up to 0.2.3 report `unknown`.
 
 Start the worker with a private, writable state mount. The UID and GID of that mount must match the process. Mount only the evidence the worker should see. Keep model credentials and the Docker socket outside the container.
 

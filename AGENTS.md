@@ -166,6 +166,7 @@ daimonos/
 ├── INSTALL.md                     # Install paths and packaging
 ├── CONTRIBUTING.md, SECURITY.md, CHANGELOG.md, CODEOWNERS
 ├── Cargo.toml                     # Rust manifest (edition 2021)
+├── build.rs                       # Embeds the source commit for `--version` (#1764)
 ├── rust-toolchain.toml            # Pinned toolchain
 ├── daimonos.default.toml          # Reference config with all tunable values
 ├── Dockerfile                     # Container image (also used by Glama)

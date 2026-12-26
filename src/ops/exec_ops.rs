@@ -1143,6 +1143,25 @@ mod tests {
         assert_eq!(merged.get("ONLY_KV"), Some(&"x".to_string()));
     }
 
+    /// Wait until a child has written a whole line to a file. The shell creates
+    /// the file before it writes, so a file that exists can still be empty
+    /// (vikunja #1865). The callers' children keep that gap open on purpose.
+    async fn wait_for_line(path: &std::path::Path) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            if text.ends_with('\n') {
+                return text;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never wrote a line to {}: {text:?}",
+                path.display()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     /// Regression for vikunja #244: `bg()` previously iterated only
     /// `session.env` and silently dropped per-call `op.kv`, producing
     /// inconsistent behavior vs `exec()`.
@@ -1159,7 +1178,10 @@ mod tests {
             &Op {
                 c: 9,
                 s: Some("sh".into()),
-                a: Some(vec!["-c".into(), "echo $BG_KV_VAR > out.txt".into()]),
+                a: Some(vec![
+                    "-c".into(),
+                    ": > out.txt; sleep 0.1; echo $BG_KV_VAR > out.txt".into(),
+                ]),
                 q: Some(dir.path().to_string_lossy().into()),
                 kv: Some(kv),
                 ..Op::default()
@@ -1171,21 +1193,7 @@ mod tests {
         let log_path = std::env::temp_dir().join(format!("daimonos_bg_{}.log", pid));
 
         let out_file = dir.path().join("out.txt");
-        let mut appeared = false;
-        for _ in 0..100 {
-            if out_file.exists() {
-                appeared = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(
-            appeared,
-            "bg subprocess never wrote out.txt within 2s (likely never ran or env not propagated)"
-        );
-
-        let written =
-            std::fs::read_to_string(&out_file).expect("bg subprocess should have created out.txt");
+        let written = wait_for_line(&out_file).await;
         assert_eq!(
             written.trim(),
             "kv_value",
@@ -1834,7 +1842,7 @@ mod tests {
         let mut session = Session::new(dir.path().to_path_buf(), Arc::new(cfg));
         let pid_file = dir.path().join("child.pid");
         let command = format!(
-            "sh -c 'sleep 30 & echo $! > \"{}\"; wait'",
+            "sh -c 'sleep 30 & : > \"{0}\"; sleep 0.1; echo $! > \"{0}\"; wait'",
             pid_file.display()
         );
         assert!(
@@ -1849,16 +1857,7 @@ mod tests {
             .await
             .ok
         );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !pid_file.exists() {
-            assert!(std::time::Instant::now() < deadline);
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let child_pid: i32 = std::fs::read_to_string(&pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        let child_pid: i32 = wait_for_line(&pid_file).await.trim().parse().unwrap();
         session.shutdown_processes().await;
         assert!(session.bg_processes.is_empty());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
