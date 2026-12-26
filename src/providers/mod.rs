@@ -409,6 +409,20 @@ impl LlmResponse {
         }
     }
 
+    /// Turn a reply that the provider did not complete into an error. The usage
+    /// stays, because the attempt may have been charged (#1870).
+    ///
+    /// Only the text stays of the content. A tool call may be cut off, and a
+    /// provider can refuse reasoning that comes back without its signature.
+    pub fn into_incomplete(mut self, msg: impl Into<String>, retryable: bool) -> Self {
+        self.content
+            .retain(|block| matches!(block, ContentBlock::Text(text) if !text.trim().is_empty()));
+        self.stop_reason = StopReason::Error;
+        self.error_message = Some(msg.into());
+        self.retryable = retryable;
+        self
+    }
+
     /// An error response classified as transient — safe to retry (#1240).
     pub fn retryable_error(msg: impl Into<String>) -> Self {
         LlmResponse {
@@ -1271,11 +1285,11 @@ pub async fn controlled_send(
                 "controlled endpoint error: unexpected redirect {status}"
             ))
             .with_http_status(status.as_u16());
-            return with_earlier_attempts(error, earlier);
+            return controlled_result(error, earlier);
         }
         if status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            return with_earlier_attempts(controlled_decode(spec, &body, &spec.model), earlier);
+            return controlled_result(controlled_decode(spec, &body, &spec.model), earlier);
         }
         let full = format!("controlled endpoint error: API {status}");
         if is_retryable_status(status.as_u16()) {
@@ -1283,19 +1297,20 @@ pub async fn controlled_send(
             continue;
         }
         let error = LlmResponse::error(full).with_http_status(status.as_u16());
-        return with_earlier_attempts(error, earlier);
+        return controlled_result(error, earlier);
     }
-    // The controlled transport owns the EXACT attempt count (FR-04 req 10):
-    // the caller's `request_retries` are the sole retry authority, consumed
-    // inside this loop. Hand back a terminal (non-retryable) error so the
-    // agent loop adds no hidden retry or error-resume of its own on top
-    // (AC-04.3). Intermediate `last` values stay retryable only to drive this
-    // local loop.
-    last.retryable = false;
-    with_earlier_attempts(last, earlier)
+    controlled_result(last, earlier)
 }
 
-fn with_earlier_attempts(mut response: LlmResponse, earlier: Usage) -> LlmResponse {
+/// The one response the agent loop sees for a controlled completion.
+///
+/// The controlled transport owns the EXACT attempt count (FR-04 req 10): the
+/// caller's `request_retries` are the sole retry authority. Hand back a
+/// terminal (non-retryable) response so the agent loop adds no hidden retry or
+/// error-resume of its own on top (AC-04.3). That includes a 200 whose reply
+/// was not complete (vikunja #1875).
+fn controlled_result(mut response: LlmResponse, earlier: Usage) -> LlmResponse {
+    response.retryable = false;
     response.usage = earlier.plus(response.usage);
     response
 }
@@ -2310,6 +2325,34 @@ mod controlled_transport_tests {
         .await;
         assert!(resp.error_message.is_some());
         assert_eq!(count.load(Ordering::SeqCst), 3);
+    }
+
+    /// vikunja #1875: an incomplete reply is transient elsewhere. Here the
+    /// caller's `request_retries` stay the only retries.
+    #[tokio::test]
+    async fn controlled_incomplete_reply_is_explained_and_not_retryable() {
+        let messages = r#"{"content":[{"type":"text","text":"Half"}]}"#;
+        let chat = r#"{"choices":[{"message":{"content":"Half"}}]}"#;
+        for (wire, body) in [(Wire::Messages, messages), (Wire::Chat, chat)] {
+            let (base, _request) =
+                mock_http_server("200 OK", "application/json", body.into()).await;
+            let spec = ControlledModelSpec {
+                wire,
+                ..messages_spec(base)
+            };
+            let resp = controlled_send(
+                &spec,
+                &ControlledRequest::default(),
+                "K",
+                &ctx_with_tool(),
+                &mut Default::default(),
+            )
+            .await;
+            assert_eq!(resp.stop_reason, StopReason::Error);
+            let message = resp.error_message.expect("a message");
+            assert!(message.contains("without a"), "{message}");
+            assert!(!resp.retryable);
+        }
     }
 
     /// vikunja #1870: the loop sees one completion, so its usage must show

@@ -219,6 +219,8 @@ def test_sudo_stays_approved_only_while_the_script_runs(root_owned, tmp_path, fa
     assert (done.returncode != 0) == bool(fails), done.stderr
     # -n: a refresh never asks for the password in the middle of the build.
     assert root_owned.calls.count("sudo -n -v") > 1
+    # A refresh that was under way when the script ended may still finish.
+    time.sleep(0.3)
     calls = len(root_owned.calls)
     time.sleep(0.3)
     assert len(root_owned.calls) == calls

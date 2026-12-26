@@ -693,7 +693,7 @@ other metadata.
 | `max_bytes` | `51200` | Maximum UTF-8 bytes in one model-visible text result |
 | `max_lines` | `2000` | Maximum lines in one model-visible text result |
 | `retention_days` | `7` | Delete older managed files during subsequent writes |
-| `intra_turn_result_budget_tokens` | `40000` | Approximate newest-first budget for prior successful results |
+| `intra_turn_result_budget_tokens` | `40000` | Approximate newest-first budget for prior successful results. Each time older results are dropped, the log has an `old_tool_results_dropped` warning |
 | `intra_turn_keep_recent_results` | `5` | Most-recent successful results always preserved |
 | `old_argument_max_chars` | `2000` | Threshold for truncating old edit/write string arguments |
 | `save_full_output` | `true` | Save a full copy and emit a saved-file pointer for bounded output. `false` (CLI `--no-output-spill`, ADR-021/FR-11) bounds in place with paging/narrowing guidance and no spill file or pointer. |

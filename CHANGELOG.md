@@ -19,9 +19,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - The log has a `provider_usage_reported` event for each provider reply, with
   the token counts as the provider reported them and the names of the counts it
   left out. It has no prompt or reply text (vikunja #1870).
+- The log has a `provider_error_ended_run` event when a provider error ends a
+  run, and an `old_tool_results_dropped` warning when old tool results are
+  removed from the context (vikunja #1875).
 
 ### Fixed
 
+- A provider reply that ended without a finish reason ended the run at once,
+  with `stop_reason: "error"` and no `error_message`. It is now retried like a
+  lost connection, within the same limits, and each attempt counts in the token
+  totals. Every error now has a message: it names a finish reason that Daimonos
+  does not know, and with the `openrouter` provider it includes an error that
+  the gateway sent inside the reply, which was ignored before (vikunja #1875).
 - A token count in the `--output json` document is now a complete total or
   `null`. If one reply reported cache writes and the next left them out, the
   document gave the sum of the first as the total of the run, which made the run

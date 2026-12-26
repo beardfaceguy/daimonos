@@ -727,7 +727,8 @@ impl StreamState {
         if let Some(response) = self.terminal.take() {
             return response;
         }
-        LlmResponse::error("openai stream ended before terminal response")
+        // The stream broke off, so the same request may succeed (#1875).
+        LlmResponse::retryable_error("openai stream ended before terminal response")
     }
 }
 
@@ -1389,6 +1390,17 @@ mod tests {
     fn numeric_stream_error_code_is_preserved() {
         let event = json!({"type":"response.error","error":{"code":429}});
         assert_eq!(stream_error_message(&event), "provider error code 429");
+    }
+
+    /// vikunja #1875.
+    #[test]
+    fn a_stream_that_breaks_off_is_transient() {
+        let mut state = StreamState::new("gpt-5.6-sol".into());
+        state.on_event(&json!({"type":"response.output_text.delta","delta":"Half"}));
+        let response = state.finish();
+        assert_eq!(response.stop_reason, StopReason::Error);
+        assert!(response.error_message.is_some());
+        assert!(response.retryable);
     }
 
     #[test]

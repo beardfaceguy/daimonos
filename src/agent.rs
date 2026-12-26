@@ -430,6 +430,31 @@ pub(crate) fn log_provider_usage(
     );
 }
 
+/// Used when a provider gives an error and no message.
+const ERROR_WITHOUT_REASON: &str = "the provider reported an error and gave no reason";
+
+/// Log a provider error that ends the run (vikunja #1875). An error that is
+/// retried has its own line, so this one is the last word on the failure.
+fn log_run_ending_error(
+    model: &str,
+    ordinal: u64,
+    attempts: u32,
+    resp: &crate::providers::LlmResponse,
+) {
+    tracing::error!(
+        target: "daimonos::agent",
+        event = "provider_error_ended_run",
+        model,
+        ordinal,
+        // Of the last request, retries included.
+        attempts,
+        retryable = resp.retryable,
+        context_overflow = resp.context_overflow,
+        error = resp.error_message.as_deref().unwrap_or(ERROR_WITHOUT_REASON),
+        "a provider error ended the run"
+    );
+}
+
 fn response_to_content(resp: Response) -> String {
     if let Some(d) = resp.d {
         serde_json::to_string(&d).unwrap_or_else(|_| "{}".to_string())
@@ -677,6 +702,19 @@ async fn microcompact_agent_history(
     let stats = crate::tool_output::microcompact_history(messages, &cfg).await;
     if stats.results_pruned == 0 && stats.arguments_pruned == 0 {
         return false;
+    }
+    if stats.results_pruned > 0 {
+        // An agent that lost what it read may read it again, so say it at the
+        // default level (vikunja #1875). Counts only, never the content.
+        tracing::warn!(
+            target: "daimonos::agent",
+            event = "old_tool_results_dropped",
+            results_dropped = stats.results_pruned,
+            estimated_tokens_dropped = stats.estimated_tokens_saved,
+            budget_tokens = cfg.intra_turn_result_budget_tokens,
+            "dropped old tool results from the context; raise \
+             tool_output.intra_turn_result_budget_tokens to keep more"
+        );
     }
 
     let (analytics, external_session_id) = {
@@ -1280,6 +1318,12 @@ async fn run_inner(
         // assistant-prefill request on the next loop iteration (#1463).
         let malformed_tool_use = crate::providers::tool_use_missing_structured_call(&resp);
         resp = crate::providers::validate_response_shape(resp);
+        // Every adapter explains its errors. This keeps the promise to callers
+        // that an error has a message if one ever does not (#1875).
+        if resp.stop_reason == StopReason::Error {
+            resp.error_message
+                .get_or_insert_with(|| ERROR_WITHOUT_REASON.to_string());
+        }
         // Providers report reasoning tokens inconsistently, but every adapter
         // crosses this shared stream boundary. Count exact UTF-8 bytes here so
         // the metric is provider-neutral and never guessed from token ratios.
@@ -1456,6 +1500,7 @@ async fn run_inner(
                     // classifier emits no `error_results` for an endpoint
                     // error, so there is no unanswered tool call to pair.
                     let _ = error_results;
+                    log_run_ending_error(&opts.model, ordinal, retries + 1, &resp);
                     if let Some(sink) = &config.final_output_sink {
                         *sink.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(FinalOutputOutcome::Failure(state.failure_json(&failure)));
@@ -1663,6 +1708,9 @@ async fn run_inner(
             | StopReason::Refusal
             | StopReason::Aborted
             | StopReason::Error => {
+                if resp.stop_reason == StopReason::Error {
+                    log_run_ending_error(&opts.model, ordinal, retries + 1, &resp);
+                }
                 return AgentResult {
                     messages: close_orphan_tool_calls(messages),
                     usage: total_usage,
@@ -9138,6 +9186,111 @@ mod tests {
                     .push(visitor.0);
             }
         }
+    }
+
+    /// Answers every call with a clone of one response.
+    struct Always(LlmResponse);
+    #[async_trait]
+    impl LlmProvider for Always {
+        async fn complete(&self, _ctx: &Context, _opts: &CompleteOpts) -> LlmResponse {
+            self.0.clone()
+        }
+    }
+
+    /// vikunja #1875: a run that a provider error ended left nothing in the
+    /// log, and the caller got an error with no message.
+    #[tokio::test]
+    async fn a_provider_error_that_ends_the_run_has_a_message_and_one_log_line() {
+        use tracing_subscriber::layer::SubscriberExt;
+        enable_tracing_callsites();
+        let silent = LlmResponse {
+            error_message: None,
+            ..LlmResponse::error("")
+        };
+        for (response, retries, expected) in [
+            (
+                LlmResponse::error("API 401: bad key"),
+                0,
+                "API 401: bad key",
+            ),
+            (
+                LlmResponse::retryable_error("API 503: busy"),
+                2,
+                "API 503: busy",
+            ),
+            (silent, 0, "gave no reason"),
+        ] {
+            let capture = EventCapture::new("daimonos::agent", "provider_error_ended_run");
+            let subscriber = tracing_subscriber::registry().with(capture.clone());
+            let guard = tracing::subscriber::set_default(subscriber);
+            let config = AgentConfig {
+                provider_retry: ProviderRetryConfig {
+                    max_attempts: retries,
+                    base_delay: std::time::Duration::ZERO,
+                    failover_models: vec![],
+                },
+                error_resume_budget: Some(1),
+                ..AgentConfig::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let result = run(
+                &Always(response),
+                shared(session_in(dir.path())),
+                vec![Message::user("hi")],
+                &config,
+            )
+            .await;
+            drop(guard);
+            assert_eq!(result.stop_reason, StopReason::Error);
+            let message = result.error_message.expect("a message");
+            assert!(message.contains(expected), "{message}");
+            assert_eq!(capture.field("error"), vec![message]);
+            assert_eq!(
+                capture.field("attempts"),
+                vec![(retries + 1).to_string()],
+                "attempts of the last request"
+            );
+        }
+    }
+
+    /// vikunja #1875: dropping old results explains an agent that reads the
+    /// same file again and again, so it must be visible in the log.
+    #[tokio::test]
+    async fn dropping_old_tool_results_is_logged() {
+        use tracing_subscriber::layer::SubscriberExt;
+        enable_tracing_callsites();
+        let capture = EventCapture::new("daimonos::agent", "old_tool_results_dropped");
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let guard = tracing::subscriber::set_default(subscriber);
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.tool_output.intra_turn_result_budget_tokens = 1;
+        cfg.tool_output.intra_turn_keep_recent_results = 1;
+        let session = shared(Session::new(dir.path().to_path_buf(), Arc::new(cfg)));
+        let mut messages = vec![Message::user("go")];
+        for id in ["a", "b", "c"] {
+            messages.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: id.into(),
+                    name: "exec".into(),
+                    input: json!({"command": "true"}),
+                }],
+            });
+            messages.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id.into(),
+                    content: "SECRET ".repeat(500),
+                    is_error: false,
+                }],
+            });
+        }
+        assert!(microcompact_agent_history(&mut messages, &session).await);
+        assert!(!microcompact_agent_history(&mut messages, &session).await);
+        drop(guard);
+        assert_eq!(capture.field("results_dropped"), vec!["2"]);
+        assert_eq!(capture.field("budget_tokens"), vec!["1"]);
     }
 
     /// vikunja #1741: the retry loop logged only *failed* attempts, so an
