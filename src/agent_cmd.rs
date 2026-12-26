@@ -1557,6 +1557,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut response = end_turn_with_text("all good");
         response.usage = Usage {
+            expected: true,
             prompt_reported: true,
             input: 11,
             output_reported: true,
@@ -1656,6 +1657,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut response = end_turn_with_text("all good");
         response.usage = Usage {
+            expected: true,
             prompt_reported: true,
             input: 0,
             output_reported: true,
@@ -1745,6 +1747,7 @@ mod tests {
         let store = Arc::new(AnalyticsStore::new(&db_path, 90).unwrap());
         let mut response = end_turn_with_text("done");
         response.usage = Usage {
+            expected: true,
             prompt_reported: true,
             input: 101,
             output_reported: true,

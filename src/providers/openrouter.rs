@@ -208,15 +208,16 @@ impl LlmProvider for OpenRouterProvider {
         };
         let resp = match sent {
             Ok(r) => r,
-            Err(e) => {
-                return LlmResponse::retryable_error(format!("openrouter request failed: {e}"))
-            }
+            Err(e) => return LlmResponse::send_error("openrouter request failed", &e),
         };
 
         let status = resp.status();
         let resp_body: Value = match resp.json().await {
             Ok(v) => v,
-            Err(e) => return LlmResponse::error(format!("openrouter response parse: {e}")),
+            Err(e) => {
+                return LlmResponse::error(format!("openrouter response parse: {e}"))
+                    .with_http_status(status.as_u16())
+            }
         };
 
         if !status.is_success() {
@@ -226,13 +227,13 @@ impl LlmProvider for OpenRouterProvider {
                 .to_string();
             let full = format!("openrouter {status}: {msg}");
             if is_context_overflow_error(&msg) {
-                return LlmResponse::context_overflow_error(full);
+                return LlmResponse::context_overflow_error(full).with_http_status(status.as_u16());
             }
             // #1240: transient upstream failure, classified provider-side.
             if super::is_retryable_status(status.as_u16()) {
-                return LlmResponse::retryable_error(full);
+                return LlmResponse::retryable_error(full).with_http_status(status.as_u16());
             }
-            return LlmResponse::error(full);
+            return LlmResponse::error(full).with_http_status(status.as_u16());
         }
 
         parse_response(&resp_body)
@@ -267,9 +268,7 @@ impl LlmProvider for OpenRouterProvider {
         };
         let resp = match sent {
             Ok(r) => r,
-            Err(e) => {
-                return LlmResponse::retryable_error(format!("openrouter request failed: {e}"))
-            }
+            Err(e) => return LlmResponse::send_error("openrouter request failed", &e),
         };
 
         let status = resp.status();
@@ -277,13 +276,13 @@ impl LlmProvider for OpenRouterProvider {
             let body_text = resp.text().await.unwrap_or_default();
             let full = format!("openrouter {status}: {body_text}");
             if is_context_overflow_error(&body_text) {
-                return LlmResponse::context_overflow_error(full);
+                return LlmResponse::context_overflow_error(full).with_http_status(status.as_u16());
             }
             // #1240: transient upstream failure, classified provider-side.
             if super::is_retryable_status(status.as_u16()) {
-                return LlmResponse::retryable_error(full);
+                return LlmResponse::retryable_error(full).with_http_status(status.as_u16());
             }
-            return LlmResponse::error(full);
+            return LlmResponse::error(full).with_http_status(status.as_u16());
         }
 
         let mut events = resp.bytes_stream().eventsource();
@@ -857,6 +856,7 @@ fn parse_usage(usage: &Value) -> Usage {
     let cache_read = details["cached_tokens"].as_u64().unwrap_or(0);
     let cache_write = details["cache_write_tokens"].as_u64().unwrap_or(0);
     Usage {
+        expected: true,
         prompt_reported: usage["prompt_tokens"].is_u64(),
         input: prompt
             .saturating_sub(cache_read)
