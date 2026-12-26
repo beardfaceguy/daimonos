@@ -500,6 +500,11 @@ indexing, and config loading, plus the agent harness: the agent loop, ACP
 engine, providers, compaction, safety gates, and the MCP bridge. All filesystem
 tests use `tempfile` crates for isolation.
 
+Both suites use a temporary home directory, so they do not change `~/.daimonos`
+(#1619). In Rust, resolve the home with `paths::home_dir()`, never from the
+`HOME` variable: in unit tests that function returns the home of the test run.
+For pytest, `tests/conftest.py` sets `HOME`.
+
 A test that writes a script and then runs it must use
 `test_support::write_executable`, not `std::fs::write`. With `std::fs::write`, a
 child that another test forks at that moment makes the run fail with "Text file

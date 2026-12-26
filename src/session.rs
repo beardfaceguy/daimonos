@@ -654,17 +654,14 @@ mod tests {
 
     #[test]
     fn path_includes_cargo_bin_if_exists() {
+        let cargo_bin = crate::paths::home_dir().unwrap().join(".cargo/bin");
+        std::fs::create_dir_all(&cargo_bin).unwrap();
         let s = test_session("/workspace");
-        if let Some(home) = crate::paths::home_dir() {
-            let cargo_bin = home.join(".cargo/bin");
-            if cargo_bin.is_dir() {
-                let path = s.env.get("PATH").expect("PATH should be set");
-                assert!(
-                    path.contains(&cargo_bin.to_string_lossy().to_string()),
-                    "PATH should contain ~/.cargo/bin, got: {path}"
-                );
-            }
-        }
+        let path = s.env.get("PATH").expect("PATH should be set");
+        assert!(
+            path.contains(&cargo_bin.to_string_lossy().to_string()),
+            "PATH should contain ~/.cargo/bin, got: {path}"
+        );
     }
 
     #[test]

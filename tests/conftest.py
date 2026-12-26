@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import shutil
 import subprocess
+import tempfile
+from pathlib import Path
 from typing import List, Optional
 
 import pytest
@@ -14,6 +18,35 @@ import pytest
 # suite never triggers a toolchain download. setdefault leaves an explicit
 # outer value untouched.
 os.environ.setdefault("RUSTUP_AUTO_INSTALL", "0")
+
+# Folders of the real home that tools need: cargo and rustup, the sign-in of
+# `gh`, and Python packages installed with `pip install --user`.
+TOOL_DIRS = (".cargo", ".rustup", ".config/gh", ".local/lib")
+
+
+def _isolate_home():
+    """Give the test run its own home, so that no test uses the real
+    `~/.daimonos` or `~/.config/daimonos` (vikunja #1619).
+
+    This runs on import, before a test module can read HOME. A pytest-xdist
+    worker inherits the home of the process that started it.
+    """
+    if os.environ.get("HOME") == os.environ.get("DAIMONOS_TEST_HOME", ""):
+        return
+    real_home = Path.home()
+    home = Path(tempfile.mkdtemp(prefix="daimonos-test-home-")).resolve()
+    # This removes the links below, not the folders they point to.
+    atexit.register(shutil.rmtree, home, ignore_errors=True)
+    for name in TOOL_DIRS:
+        if (real_home / name).is_dir():
+            (home / name).parent.mkdir(parents=True, exist_ok=True)
+            (home / name).symlink_to(real_home / name)
+    os.environ["HOME"] = os.environ["DAIMONOS_TEST_HOME"] = str(home)
+    for name in ("XDG_CONFIG_HOME", "XDG_STATE_HOME"):
+        os.environ.pop(name, None)
+
+
+_isolate_home()
 
 
 class DaimonosClient:

@@ -1877,13 +1877,8 @@ impl LoggingConfig {
         if let Some(path) = &self.directory {
             return crate::paths::expand_tilde(path);
         }
-        if let Some(state_home) = std::env::var_os("XDG_STATE_HOME") {
-            return std::path::PathBuf::from(state_home)
-                .join("daimonos")
-                .join("logs");
-        }
-        if let Some(home) = crate::paths::home_dir() {
-            return home.join(".local/state/daimonos/logs");
+        if let Some(state_home) = crate::paths::state_home() {
+            return state_home.join("daimonos").join("logs");
         }
         std::path::PathBuf::from("/tmp/daimonos-logs")
     }
