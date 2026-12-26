@@ -2077,10 +2077,9 @@ mod tests {
             let message = response.error_message.expect("a message");
             assert!(message.contains("without a finish reason"), "{message}");
             assert!(response.retryable);
-            // The partial text stays. An unfinished tool call does not: it
-            // must not be answered or run.
-            assert_eq!(response.content.len(), 1);
-            assert!(matches!(&response.content[0], ContentBlock::Text(t) if t == "Half"));
+            // The request is sent again, so nothing of this reply may stay in
+            // the history: the next reply would only continue it (#1880).
+            assert!(response.content.is_empty());
             // The provider may charge for it (#1870).
             assert_eq!(response.usage.reported_output_tokens(), None);
             assert!(response.usage.expected);
@@ -2109,6 +2108,7 @@ mod tests {
                 !response.retryable,
                 "the same request gives the same reason"
             );
+            assert!(matches!(&response.content[..], [ContentBlock::Text(t)] if t == "Half"));
         }
     }
 

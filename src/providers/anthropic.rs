@@ -1016,7 +1016,7 @@ mod tests {
         assert!(cut.retryable);
         let message = cut.error_message.expect("a message");
         assert!(message.contains("without a stop reason"), "{message}");
-        assert_eq!(cut.content.len(), 1, "the partial text stays");
+        assert!(cut.content.is_empty(), "the request is sent again");
 
         let mut unknown = StreamState::default();
         unknown.on_data(&json!({"type": "message_delta", "delta": {"stop_reason": "new_reason"}}));

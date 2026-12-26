@@ -298,6 +298,18 @@ def test_a_reply_without_a_finish_reason_is_retried(daimonos_binary, tmp_path, f
     assert only_json_document(done.stdout)["final_text"] == "finished"
 
 
+def test_the_final_text_is_whole_after_the_turn_is_resumed(daimonos_binary, tmp_path, fake_provider):
+    """vikunja #1880: after three broken replies the model was told to continue
+    the partial text, and `final_text` had only the continuation."""
+    provider = fake_provider([unfinished()] * 3 + [text_reply("finished")])
+    done = Harness(daimonos_binary, tmp_path, provider.port).agent("--output", "json", "go")
+    assert done.returncode == 0, done.stderr
+    assert only_json_document(done.stdout)["final_text"] == "finished"
+    # The resumed request is the first one again.
+    assert len(provider.requests) == 4
+    assert provider.requests[3]["messages"] == provider.requests[0]["messages"]
+
+
 def test_a_provider_error_that_ends_the_run_is_explained_and_logged(daimonos_binary, tmp_path, fake_provider):
     """vikunja #1875."""
     in_band = dict(text_reply(""), finish_reason="error",

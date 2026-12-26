@@ -412,11 +412,18 @@ impl LlmResponse {
     /// Turn a reply that the provider did not complete into an error. The usage
     /// stays, because the attempt may have been charged (#1870).
     ///
-    /// Only the text stays of the content. A tool call may be cut off, and a
-    /// provider can refuse reasoning that comes back without its signature.
+    /// A retryable reply keeps no content, as when the connection was lost. The
+    /// loop sends the request again, and with partial text in the history the
+    /// next reply would only continue it, so the final text would lose its
+    /// start (vikunja #1880).
+    ///
+    /// Any other reply is the last one. Of that, the text stays. A tool call
+    /// may be cut off, and a provider can refuse reasoning that comes back
+    /// without its signature.
     pub fn into_incomplete(mut self, msg: impl Into<String>, retryable: bool) -> Self {
-        self.content
-            .retain(|block| matches!(block, ContentBlock::Text(text) if !text.trim().is_empty()));
+        self.content.retain(|block| {
+            !retryable && matches!(block, ContentBlock::Text(text) if !text.trim().is_empty())
+        });
         self.stop_reason = StopReason::Error;
         self.error_message = Some(msg.into());
         self.retryable = retryable;
