@@ -244,7 +244,7 @@ const AGENT_RUNS_COLUMNS: &str = "id, timestamp, session_id, external_session_id
     input_tokens, output_tokens, reasoning_output_tokens, thinking_bytes,
     cache_read_tokens, cache_write_tokens, stop_reason, turns, oneshot_session_id";
 
-/// The usage columns that 0.2.1 and earlier declared `NOT NULL`.
+/// The usage columns that 0.2.5 and earlier declared `NOT NULL`.
 const AGENT_RUNS_USAGE_COLUMNS: [&str; 4] = [
     "input_tokens",
     "output_tokens",
@@ -309,7 +309,7 @@ fn migrate_schema(conn: &Connection) -> Result<(), String> {
     relax_agent_runs_usage_not_null(conn)
 }
 
-/// Vikunja #1763: through 0.2.1, `agent_runs` declared its usage counts
+/// Vikunja #1763: through 0.2.5, `agent_runs` declared its usage counts
 /// `NOT NULL`, so a count the provider never reported was stored as `0`.
 /// SQLite cannot drop a `NOT NULL` constraint in place, so a table that
 /// still carries one is rebuilt: create the nullable shape, copy every row,
@@ -847,7 +847,7 @@ impl AnalyticsStore {
                 ));
                 if ar.runs_with_unknown_usage > 0 {
                     out.push_str(&format!(
-                        "  Totals exclude {} run(s) with unreported usage\n",
+                        "  {} run(s) left a count out; each total covers the runs that reported it\n",
                         ar.runs_with_unknown_usage
                     ));
                 }
@@ -1778,7 +1778,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("pre_1763.db");
         {
-            // The agent_runs shape shipped through 0.2.1: usage NOT NULL.
+            // The agent_runs shape shipped through 0.2.5: usage NOT NULL.
             let conn = Connection::open(&db_path).unwrap();
             conn.execute_batch(
                 "CREATE TABLE agent_runs (
@@ -1933,7 +1933,8 @@ mod tests {
         );
         assert!(report.contains("Cache hit rate: unknown"), "{report}");
         assert!(
-            report.contains("1 run(s) with unreported usage"),
+            report
+                .contains("1 run(s) left a count out; each total covers the runs that reported it"),
             "{report}"
         );
         assert!(!report.contains("0.0%"), "{report}");

@@ -12,8 +12,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - The `agent_runs` table of `analytics.db` stored a number for a token count that
   the result document of the same run reported as `null`: `0`, or the sum of the
   replies that did report it. Such a count is now NULL. An existing database is
-  changed the first time this version opens it. Its old rows keep their numbers,
-  because nothing recorded which of them were unknown. `daimonos --stats` prints
+  changed the first time this version records to it; 0.2.5 can still use it
+  after that. Old rows keep their numbers, because nothing recorded which of
+  them were unknown. `daimonos --stats` prints
   `unknown` for a total that no run reported, says how many runs left a count
   out, and calculates the cache hit rate only from runs that reported both the
   input and the cache reads (vikunja #1763).
