@@ -7,6 +7,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-25
+
+### Fixed
+
+- When a provider broke off the same reply three times in a row, `final_text`
+  of a one-shot run could have only the end of the answer, with
+  `stop_reason: "end_turn"` and exit code 0. The model was told to continue the
+  partial text of the third reply. The partial text is now dropped and the whole
+  reply is requested again. Only 0.2.4 has this defect (vikunja #1880).
+
 ## [0.2.4] - 2026-12-25
 
 ### Changed
