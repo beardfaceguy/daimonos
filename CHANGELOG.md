@@ -14,8 +14,26 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   same time instead of one after another. The same tools are offered as before.
   A machine with no spare CPU gains little (vikunja #1836).
 
+### Added
+
+- The log has a `provider_usage_reported` event for each provider reply, with
+  the token counts as the provider reported them and the names of the counts it
+  left out. It has no prompt or reply text (vikunja #1870).
+
 ### Fixed
 
+- A token count in the `--output json` document is now a complete total or
+  `null`. If one reply reported cache writes and the next left them out, the
+  document gave the sum of the first as the total of the run, which made the run
+  look cheaper than it was. **Meaning change:** `input_tokens`, `output_tokens`,
+  `cache_read_tokens` and `cache_write_tokens` are now `null` when any reply left
+  the count out, or when a request failed in a way that may have been charged,
+  such as a broken stream that was then retried. A caller can therefore see
+  `null` where it saw a number before. No field was renamed, and
+  `schema_version` stays 1 (vikunja #1870).
+- With the `anthropic` provider, a stream that ended early reported the
+  placeholder output count from its start as the real one. It now reports none
+  (vikunja #1870).
 - `daimonos --version` reports the commit the binary was built from. Every
   published binary up to 0.2.3 reported `source_commit unknown`, because no
   release build set the value. A build from a Git checkout now reports its

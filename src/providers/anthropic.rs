@@ -189,6 +189,7 @@ struct AnthropicUsage {
 
 fn map_usage(raw: AnthropicUsage) -> Usage {
     Usage {
+        expected: true,
         prompt_reported: raw.input_tokens.is_some(),
         input: raw.input_tokens.unwrap_or_default(),
         output_reported: raw.output_tokens.is_some(),
@@ -581,6 +582,9 @@ impl StreamState {
             Some("message_start") => {
                 if let Ok(u) = serde_json::from_value(data["message"]["usage"].clone()) {
                     self.usage = u;
+                    // A placeholder here. `message_delta` has the real count,
+                    // and a stream that ends before it reported none (#1870).
+                    self.usage.output_tokens = None;
                 }
             }
             Some("content_block_start") => {
@@ -768,7 +772,7 @@ impl LlmProvider for AnthropicProvider {
             };
 
         let resp = match result {
-            Err(e) => return LlmResponse::retryable_error(format!("network error: {e}")),
+            Err(e) => return LlmResponse::send_error("network error", &e),
             Ok(r) => r,
         };
 
@@ -777,14 +781,14 @@ impl LlmProvider for AnthropicProvider {
             let body = resp.text().await.unwrap_or_default();
             let full = format!("API {status}: {body}");
             if is_context_overflow_error(&body) {
-                return LlmResponse::context_overflow_error(full);
+                return LlmResponse::context_overflow_error(full).with_http_status(status.as_u16());
             }
             // #1240: classify transient upstream failures here so core can
             // retry without inspecting provider phrasing (ADR-001).
             if super::is_retryable_status(status.as_u16()) {
-                return LlmResponse::retryable_error(full);
+                return LlmResponse::retryable_error(full).with_http_status(status.as_u16());
             }
-            return LlmResponse::error(full);
+            return LlmResponse::error(full).with_http_status(status.as_u16());
         }
 
         let raw: AnthropicResponse = match resp.json().await {
@@ -840,7 +844,7 @@ impl LlmProvider for AnthropicProvider {
             };
 
         let resp = match result {
-            Err(e) => return LlmResponse::retryable_error(format!("network error: {e}")),
+            Err(e) => return LlmResponse::send_error("network error", &e),
             Ok(r) => r,
         };
 
@@ -849,14 +853,14 @@ impl LlmProvider for AnthropicProvider {
             let body = resp.text().await.unwrap_or_default();
             let full = format!("API {status}: {body}");
             if is_context_overflow_error(&body) {
-                return LlmResponse::context_overflow_error(full);
+                return LlmResponse::context_overflow_error(full).with_http_status(status.as_u16());
             }
             // #1240: classify transient upstream failures here so core can
             // retry without inspecting provider phrasing (ADR-001).
             if super::is_retryable_status(status.as_u16()) {
-                return LlmResponse::retryable_error(full);
+                return LlmResponse::retryable_error(full).with_http_status(status.as_u16());
             }
-            return LlmResponse::error(full);
+            return LlmResponse::error(full).with_http_status(status.as_u16());
         }
 
         let mut events = resp.bytes_stream().eventsource();
@@ -2201,6 +2205,26 @@ mod tests {
         assert_eq!(resp.stop_reason, StopReason::EndTurn);
         assert_eq!(resp.usage.input, 10);
         assert_eq!(resp.usage.output, 5);
+    }
+
+    /// vikunja #1870: `message_start` carries a placeholder output count. A
+    /// stream that ends before `message_delta` never reported the real one.
+    #[test]
+    fn a_stream_that_ends_early_has_no_output_count() {
+        let start = json!({"type": "message_start", "message": {"usage": {
+            "input_tokens": 10, "output_tokens": 1,
+            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}});
+        let mut cut = StreamState::default();
+        cut.on_data(&start);
+        let usage = cut.finish().usage;
+        assert_eq!(usage.reported_output_tokens(), None);
+        assert_eq!(usage.reported_input_tokens(), Some(10));
+
+        let mut whole = StreamState::default();
+        whole.on_data(&start);
+        whole.on_data(&json!({"type": "message_delta",
+            "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 42}}));
+        assert_eq!(whole.finish().usage.reported_output_tokens(), Some(42));
     }
 
     #[test]

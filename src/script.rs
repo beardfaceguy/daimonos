@@ -1200,6 +1200,7 @@ async fn run_one_subcall_async(env: &SubcallEnv, prompt: &str) -> Result<String,
         .complete(&context, &opts)
         .instrument(generation.span().clone())
         .await;
+    crate::agent::log_provider_usage("script_subcall", &env.model, ordinal, 1, &resp);
     // Recover a poisoned lock's inner value rather than silently dropping this
     // sub-call's spend (matches the caller-side fold-in in the agent loop).
     let mut acc = env.usage.lock().unwrap_or_else(|p| p.into_inner());

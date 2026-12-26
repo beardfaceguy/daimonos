@@ -230,13 +230,49 @@ the document.
 | `context_overflow` | boolean | True when the request did not fit the context window |
 | `final_text` | string | The text of the last assistant message of this invocation |
 | `turns` | integer | The messages that this invocation added after its input |
-| `usage` | object | `input_tokens`, `output_tokens`, `reasoning_output_tokens` (or null), `thinking_bytes`, `cache_read_tokens`, `cache_write_tokens`. `input_tokens` excludes cache reads, so `input_tokens + cache_read_tokens + cache_write_tokens` is the provider's reported prompt total. There is no cost field (ADR-041). |
+| `usage` | object | `input_tokens`, `output_tokens`, `reasoning_output_tokens`, `cache_read_tokens`, `cache_write_tokens`, each a number or null, and `thinking_bytes`. See "Token counts" below. There is no cost field (ADR-041). |
 | `evidence` | object | `status`: `unknown`, `no_mutations`, `verified`, or `unverified` |
 | `duration_ms` | integer | Time from the start of the run function to the document. It includes the system prompt, the MCP server start, the agent loop, and the session save. It excludes the process start, the configuration, the provider setup, and the claim of the session. |
 
-`usage`, `stop_reason`, and `turns` cover this invocation only, and they have
-the same values as the `agent_runs` row of the run. `input_tokens` does not
-include the cached tokens.
+`usage`, `stop_reason`, and `turns` cover this invocation only. `stop_reason`
+and `turns` have the same values as the `agent_runs` row of the run. The row has
+the same token counts, except where the document has null: the row then holds the
+sum of what was reported, or 0 (vikunja #1763).
+
+**Token counts**
+
+A count is a complete total or null, never a partial sum (vikunja #1870):
+
+- A number, `0` included, means that every provider reply of the run reported
+  the count. This covers each request of the tool loop and each retry.
+- Null means that at least one reply left the count out, or that no reply came.
+- A failed request also makes the counts null, because the provider may have
+  charged for it: a broken stream, a timeout, or a status such as 500 or 502.
+  It does not when the provider did no work: a connection that failed, a
+  redirect, 503, 529, or a 4xx status other than 408.
+- `reasoning_output_tokens` is the exception. It is a detail of `output_tokens`,
+  and it is the sum of the replies that reported it.
+
+`input_tokens` excludes the cached tokens that the provider reported. When no
+count is null, `input_tokens + cache_read_tokens + cache_write_tokens` is the
+provider's prompt total. When a cache count is null, `input_tokens` is still
+given, and it can include cached tokens that the provider did not list
+separately.
+
+To see which reply left a count out, read the `provider_usage_reported` events
+in the log (level `info`). There is one for each provider reply, also for one
+that is retried:
+
+| Field | Content |
+|---|---|
+| `kind` | `agent`. Other modes also have `script_subcall` and `compaction_summary` |
+| `model`, `ordinal`, `attempt`, `stop_reason` | The request. `ordinal` and `attempt` match the `provider_attempt_started` event |
+| `usage_expected` | False when the provider did no work, so no count is missing |
+| `prompt_tokens`, `input_tokens`, `output_tokens`, `reasoning_output_tokens`, `cache_read_tokens`, `cache_write_tokens` | The reported counts. A count that was not reported has no field; a reported zero is `0` |
+| `not_reported` | The names of the missing counts, separated by commas |
+
+The event has token counts only, never prompt or reply text. A controlled
+request (ADR-025) makes its retries inside one event.
 
 Interactive controls include Up/Down prompt history, PageUp/PageDown transcript
 scrolling, Home/End jumps, and `/help`. Pass `--no-color` for monochrome

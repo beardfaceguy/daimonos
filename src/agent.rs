@@ -390,26 +390,44 @@ pub struct ConfigInvalid {
 
 // --- Pure helpers ---
 
+/// Add one reply, or one total, to a total. See [`Usage::plus`].
 pub fn accumulate_usage(acc: Usage, turn: Usage) -> Usage {
-    Usage {
-        prompt_reported: acc.prompt_reported || turn.prompt_reported,
-        input: acc.input + turn.input,
-        output_reported: acc.output_reported || turn.output_reported,
-        output: acc.output + turn.output,
-        // Aggregates carry the subtotal of provider-reported details. `None`
-        // survives only when no call reported the field; mixed-provider
-        // failover therefore remains visibly partial instead of fabricating a
-        // token count for the unreported call.
-        reasoning_output: match (acc.reasoning_output, turn.reasoning_output) {
-            (None, None) => None,
-            (left, right) => Some(left.unwrap_or(0) + right.unwrap_or(0)),
-        },
-        thinking_bytes: acc.thinking_bytes.saturating_add(turn.thinking_bytes),
-        cache_read_reported: acc.cache_read_reported || turn.cache_read_reported,
-        cache_read: acc.cache_read + turn.cache_read,
-        cache_write_reported: acc.cache_write_reported || turn.cache_write_reported,
-        cache_write: acc.cache_write + turn.cache_write,
-    }
+    acc.plus(turn)
+}
+
+/// Log the token counts of one provider reply as the provider reported them
+/// (vikunja #1870), so that a total of `null` can be traced to the reply that
+/// left the count out.
+///
+/// A count that was not reported has no field and is named in `not_reported`;
+/// a reported zero is `0`. Token counts only: never prompt or reply text.
+pub(crate) fn log_provider_usage(
+    kind: &'static str,
+    model: &str,
+    ordinal: u64,
+    attempt: u64,
+    resp: &crate::providers::LlmResponse,
+) {
+    let usage = &resp.usage;
+    tracing::info!(
+        target: "daimonos::agent",
+        event = "provider_usage_reported",
+        kind,
+        model,
+        ordinal,
+        attempt,
+        stop_reason = resp.stop_reason.as_str(),
+        // False when the provider did no work, such as a refused request.
+        usage_expected = usage.expected,
+        prompt_tokens = usage.reported_prompt_tokens(),
+        input_tokens = usage.reported_input_tokens(),
+        output_tokens = usage.reported_output_tokens(),
+        reasoning_output_tokens = usage.reasoning_output,
+        cache_read_tokens = usage.reported_cache_read(),
+        cache_write_tokens = usage.reported_cache_write(),
+        not_reported = usage.unreported_counts().join(","),
+        "provider reply usage"
+    );
 }
 
 fn response_to_content(resp: Response) -> String {
@@ -1184,8 +1202,8 @@ async fn run_inner(
             });
         // Transient failures are retried in place with bounded backoff (#1240).
         // The retry sits inside the generation so one logical model turn stays
-        // one generation: a 5xx bills no tokens, so there is nothing to
-        // attribute to a separate attempt.
+        // one generation. An attempt that may have been charged still counts
+        // in the run's usage, where it makes the totals unknown (#1870).
         let mut retries = 0u32;
         let mut thinking_bytes = 0u64;
         let mut resp = loop {
@@ -1230,9 +1248,17 @@ async fn run_inner(
                         .await
                 }
             };
+            log_provider_usage(
+                "agent",
+                &opts.model,
+                ordinal,
+                u64::from(retries) + 1,
+                &attempt,
+            );
             if !attempt.retryable || retries >= config.provider_retry.max_attempts {
                 break attempt;
             }
+            total_usage = accumulate_usage(total_usage, attempt.usage.clone());
             retries += 1;
             let delay = retry_backoff(config.provider_retry.base_delay, retries);
             tracing::warn!(
@@ -2683,6 +2709,13 @@ impl SummaryRequest {
                     .instrument(generation.span().clone())
                     .await;
                 generation.finish(&resp);
+                log_provider_usage(
+                    "compaction_summary",
+                    &self.opts.model,
+                    ordinal,
+                    summary_attempts,
+                    &resp,
+                );
                 usage = accumulate_usage(std::mem::take(&mut usage), resp.usage.clone());
                 if let Some(log_cfg) = &self.token_log {
                     let context_composition =
@@ -6549,6 +6582,7 @@ mod tests {
     #[test]
     fn token_log_line_has_expected_fields() {
         let usage = Usage {
+            expected: true,
             prompt_reported: true,
             input: 120,
             output_reported: true,
@@ -6917,6 +6951,172 @@ mod tests {
         let total = accumulate_usage(mock_usage(500, 250), Usage::default());
         assert_eq!(total.input, 500);
         assert_eq!(total.output, 250);
+    }
+
+    /// The usage of one chat-completions reply, parsed as the adapter does.
+    fn reply_usage(usage: serde_json::Value) -> Usage {
+        crate::providers::openrouter::parse_response(&json!({
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": usage,
+        }))
+        .usage
+    }
+
+    /// The four counts as the result document reports them.
+    fn reported(usage: &Usage) -> [Option<u64>; 4] {
+        [
+            usage.reported_input_tokens(),
+            usage.reported_output_tokens(),
+            usage.reported_cache_read(),
+            usage.reported_cache_write(),
+        ]
+    }
+
+    fn full_reply() -> Usage {
+        reply_usage(json!({
+            "prompt_tokens": 120, "completion_tokens": 9,
+            "prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 5},
+        }))
+    }
+
+    /// vikunja #1870: the sum of the replies that reported a count is not the
+    /// total of the run. It must not be given as one.
+    #[test]
+    fn a_count_that_one_reply_left_out_has_no_total() {
+        let cases = [
+            (
+                "cache writes",
+                json!({"prompt_tokens": 10, "completion_tokens": 2,
+                       "prompt_tokens_details": {"cached_tokens": 0}}),
+                [Some(25), Some(11), Some(100), None],
+            ),
+            (
+                "cache reads",
+                json!({"prompt_tokens": 10, "completion_tokens": 2,
+                       "prompt_tokens_details": {"cache_write_tokens": 0}}),
+                [Some(25), Some(11), None, Some(5)],
+            ),
+            (
+                "output",
+                json!({"prompt_tokens": 10,
+                       "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}}),
+                [Some(25), None, Some(100), Some(5)],
+            ),
+            (
+                "prompt",
+                json!({"completion_tokens": 2,
+                       "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}}),
+                [None, Some(11), Some(100), Some(5)],
+            ),
+            ("everything", json!(null), [None; 4]),
+        ];
+        for (left_out, second, expected) in cases {
+            let second = reply_usage(second);
+            for (first, then) in [
+                (full_reply(), second.clone()),
+                (second.clone(), full_reply()),
+            ] {
+                let total = [first, then]
+                    .into_iter()
+                    .fold(Usage::default(), accumulate_usage);
+                assert_eq!(reported(&total), expected, "left out: {left_out}");
+                // A later complete reply does not make the total complete again,
+                // and adding a finished total to an empty one changes nothing.
+                let session = accumulate_usage(Usage::default(), total.clone());
+                assert_eq!(reported(&session), expected, "left out: {left_out}");
+                let later = reported(&accumulate_usage(total, full_reply()));
+                assert_eq!(
+                    later.map(|n| n.is_none()),
+                    expected.map(|n| n.is_none()),
+                    "left out: {left_out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn counts_that_every_reply_reported_are_summed_and_a_zero_counts() {
+        let zeros = reply_usage(json!({
+            "prompt_tokens": 0, "completion_tokens": 0,
+            "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+        }));
+        let total = accumulate_usage(
+            accumulate_usage(
+                accumulate_usage(Usage::default(), full_reply()),
+                zeros.clone(),
+            ),
+            full_reply(),
+        );
+        assert_eq!(reported(&total), [Some(30), Some(18), Some(200), Some(10)]);
+        assert_eq!(
+            reported(&accumulate_usage(Usage::default(), zeros)),
+            [Some(0); 4]
+        );
+        assert_eq!(
+            reported(&accumulate_usage(Usage::default(), full_reply())),
+            reported(&full_reply()),
+            "a run with one reply has the counts of that reply"
+        );
+    }
+
+    /// Compaction and budgets read the raw counters, so these keep the sum of
+    /// what was reported.
+    #[test]
+    fn an_unknown_total_keeps_the_partial_sum_in_the_raw_counters() {
+        let total = accumulate_usage(full_reply(), reply_usage(json!(null)));
+        assert_eq!(reported(&total), [None; 4]);
+        assert_eq!(
+            (
+                total.input,
+                total.output,
+                total.cache_read,
+                total.cache_write
+            ),
+            (15, 9, 100, 5)
+        );
+        assert_eq!(total.prompt_tokens(), 120);
+    }
+
+    /// An attempt that broke off may have been charged. Its retry must not
+    /// hide it (vikunja #1870).
+    #[tokio::test]
+    async fn a_retried_attempt_that_may_have_been_charged_makes_the_totals_unknown() {
+        struct BreaksOnce(Mutex<u32>);
+        #[async_trait]
+        impl LlmProvider for BreaksOnce {
+            async fn complete(&self, _ctx: &Context, _opts: &CompleteOpts) -> LlmResponse {
+                let mut calls = self.0.lock().unwrap();
+                *calls += 1;
+                if *calls == 1 {
+                    return LlmResponse::retryable_error("stream error: connection reset");
+                }
+                LlmResponse {
+                    usage: full_reply(),
+                    ..end_turn_resp()
+                }
+            }
+        }
+        let provider = BreaksOnce(Mutex::new(0));
+        let config = AgentConfig {
+            provider_retry: ProviderRetryConfig {
+                max_attempts: 1,
+                base_delay: std::time::Duration::ZERO,
+                failover_models: vec![],
+            },
+            ..AgentConfig::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let result = run(
+            &provider,
+            shared(session_in(dir.path())),
+            vec![Message::user("hi")],
+            &config,
+        )
+        .await;
+        assert_eq!(result.stop_reason, StopReason::EndTurn);
+        assert_eq!(*provider.0.lock().unwrap(), 2);
+        assert_eq!(reported(&result.usage), [None; 4]);
+        assert_eq!(result.usage.output, 9, "the partial sum stays available");
     }
 
     #[test]
