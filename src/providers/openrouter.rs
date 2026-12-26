@@ -365,6 +365,8 @@ struct StreamState {
     reasoning_details: Vec<Value>,
     tool_calls: Vec<PartialToolCall>,
     finish_reason: Option<String>,
+    /// An error the gateway reported inside the stream (vikunja #1875).
+    error: Value,
     usage: Value,
 }
 
@@ -381,8 +383,11 @@ impl StreamState {
         }
 
         let choice = &chunk["choices"][0];
-        if let Some(fr) = choice["finish_reason"].as_str() {
+        if let Some(fr) = finish_reason_of(choice) {
             self.finish_reason = Some(fr.to_string());
+        }
+        if let Some(error) = in_band_error(chunk) {
+            self.error = error.clone();
         }
 
         let delta = &choice["delta"];
@@ -442,14 +447,15 @@ impl StreamState {
         }
         let stop_reason = map_finish_reason(self.finish_reason.as_deref());
         let usage = parse_usage(&self.usage);
-        LlmResponse {
+        let response = LlmResponse {
             retryable: false,
             content,
             stop_reason,
             error_message: None,
             context_overflow: false,
             usage,
-        }
+        };
+        explain_error(response, self.finish_reason.as_deref(), &self.error)
     }
 }
 
@@ -785,7 +791,7 @@ fn reasoning_blocks(thinking: &str, details: Vec<Value>) -> Vec<ContentBlock> {
 /// Parse an OpenRouter (OpenAI-format) response body into our neutral types.
 pub(crate) fn parse_response(body: &Value) -> LlmResponse {
     let choice = &body["choices"][0];
-    let finish_reason = choice["finish_reason"].as_str();
+    let finish_reason = finish_reason_of(choice);
     let stop_reason = map_finish_reason(finish_reason);
 
     let usage = parse_usage(&body["usage"]);
@@ -822,13 +828,76 @@ pub(crate) fn parse_response(body: &Value) -> LlmResponse {
             .to_string()
     });
 
-    LlmResponse {
+    let response = LlmResponse {
         retryable: false,
         content,
         stop_reason,
         error_message,
         context_overflow: false,
         usage,
+    };
+    explain_error(
+        response,
+        finish_reason,
+        in_band_error(body).unwrap_or(&Value::Null),
+    )
+}
+
+/// The reason a choice gives for its end. Empty means the same as absent.
+fn finish_reason_of(choice: &Value) -> Option<&str> {
+    choice["finish_reason"]
+        .as_str()
+        .filter(|reason| !reason.is_empty())
+}
+
+/// The error inside a reply or a stream chunk. A gateway puts it there when it
+/// already sent `200 OK`:
+/// <https://openrouter.ai/docs/api_reference/errors-and-debugging>
+fn in_band_error(body: &Value) -> Option<&Value> {
+    [&body["error"], &body["choices"][0]["error"]]
+        .into_iter()
+        .find(|error| !error.is_null())
+}
+
+/// Give a reply that ended with an error its message, and say whether the same
+/// request may succeed (vikunja #1875). A reply with any other end is complete,
+/// so it is returned as it is.
+fn explain_error(response: LlmResponse, finish_reason: Option<&str>, error: &Value) -> LlmResponse {
+    if response.stop_reason != StopReason::Error {
+        return response;
+    }
+    if !error.is_null() {
+        let detail = error["message"]
+            .as_str()
+            .or(error.as_str())
+            .unwrap_or("no details");
+        // The code is an HTTP status. Without one, the request was accepted
+        // and then failed, which is a fault of the upstream.
+        let status = match &error["code"] {
+            Value::String(code) => code.parse().ok(),
+            code => code.as_u64().and_then(|code| u16::try_from(code).ok()),
+        };
+        let context_overflow = is_context_overflow_error(detail);
+        let retryable = !context_overflow && status.is_none_or(super::is_retryable_status);
+        let status = status.map(|code| format!(" {code}")).unwrap_or_default();
+        return LlmResponse {
+            context_overflow,
+            ..response.into_incomplete(
+                format!("openrouter error{status} inside the reply: {detail}"),
+                retryable,
+            )
+        };
+    }
+    match finish_reason {
+        None => response.into_incomplete("openrouter reply ended without a finish reason", true),
+        // The upstream failed part way and gave no details.
+        Some("error") => {
+            response.into_incomplete("openrouter reply ended with finish reason \"error\"", true)
+        }
+        Some(unknown) => response.into_incomplete(
+            format!("openrouter reply ended with an unknown finish reason: {unknown:?}"),
+            false,
+        ),
     }
 }
 
@@ -1976,6 +2045,109 @@ mod tests {
         assert_eq!(resp.usage.output, 0);
         assert_eq!(resp.usage.cache_read, 0);
         assert_eq!(resp.usage.cache_write, 0);
+    }
+
+    // --- replies that did not finish (vikunja #1875) ---
+
+    /// Stream `chunks` and return the response.
+    fn streamed(chunks: &[Value]) -> LlmResponse {
+        let mut state = StreamState::default();
+        for chunk in chunks {
+            state.on_chunk(chunk);
+        }
+        state.finish()
+    }
+
+    fn partial_text() -> Value {
+        json!({"choices": [{"delta": {"content": "Half"}, "finish_reason": null}]})
+    }
+
+    #[test]
+    fn a_stream_without_a_finish_reason_is_a_transient_error_with_a_message() {
+        let half_a_call = json!({"choices": [{"delta": {"tool_calls": [{
+            "index": 0, "id": "c1", "function": {"name": "exec", "arguments": "{\"comm"}
+        }]}}]});
+        let empty_reason = json!({"choices": [{"delta": {}, "finish_reason": ""}]});
+        for chunks in [
+            vec![partial_text(), half_a_call],
+            vec![partial_text(), empty_reason],
+        ] {
+            let response = streamed(&chunks);
+            assert_eq!(response.stop_reason, StopReason::Error);
+            let message = response.error_message.expect("a message");
+            assert!(message.contains("without a finish reason"), "{message}");
+            assert!(response.retryable);
+            // The partial text stays. An unfinished tool call does not: it
+            // must not be answered or run.
+            assert_eq!(response.content.len(), 1);
+            assert!(matches!(&response.content[0], ContentBlock::Text(t) if t == "Half"));
+            // The provider may charge for it (#1870).
+            assert_eq!(response.usage.reported_output_tokens(), None);
+            assert!(response.usage.expected);
+        }
+    }
+
+    #[test]
+    fn an_empty_finish_reason_does_not_replace_a_real_one() {
+        let stop = json!({"choices": [{"delta": {}, "finish_reason": "stop"}]});
+        let empty = json!({"choices": [{"delta": {}, "finish_reason": ""}]});
+        let response = streamed(&[partial_text(), stop, empty]);
+        assert_eq!(response.stop_reason, StopReason::EndTurn);
+        assert_eq!(response.error_message, None);
+    }
+
+    #[test]
+    fn an_unknown_finish_reason_is_named_and_not_retried() {
+        let chunk = json!({"choices": [{"delta": {}, "finish_reason": "new_reason"}]});
+        let body = json!({"choices": [{"message": {"content": "Half"},
+                                       "finish_reason": "new_reason"}]});
+        for response in [streamed(&[partial_text(), chunk]), parse_response(&body)] {
+            assert_eq!(response.stop_reason, StopReason::Error);
+            let message = response.error_message.expect("a message");
+            assert!(message.contains("new_reason"), "{message}");
+            assert!(
+                !response.retryable,
+                "the same request gives the same reason"
+            );
+        }
+    }
+
+    /// The gateway sent `200 OK` before the failure, so it reports it in the
+    /// body: https://openrouter.ai/docs/api_reference/errors-and-debugging
+    #[test]
+    fn an_error_inside_a_reply_is_reported_and_classified_by_its_code() {
+        for (code, retryable) in [
+            (json!(502), true),
+            (json!(429), true),
+            (json!("529"), true),
+            (json!("server_error"), true),
+            (Value::Null, true),
+            (json!(400), false),
+            (json!(402), false),
+        ] {
+            let error = json!({"code": code, "message": "Provider disconnected"});
+            let replies = [
+                streamed(&[
+                    partial_text(),
+                    json!({"error": error, "choices": [{"delta": {"content": ""},
+                                                       "finish_reason": "error"}]}),
+                ]),
+                streamed(&[partial_text(), json!({"error": error})]),
+                parse_response(&json!({"id": "gen-1", "error": error})),
+                parse_response(&json!({"choices": [{
+                    "message": {"content": "Half"}, "finish_reason": "error", "error": error}]})),
+            ];
+            for response in replies {
+                assert_eq!(response.stop_reason, StopReason::Error);
+                let message = response.error_message.expect("a message");
+                assert!(message.contains("Provider disconnected"), "{message}");
+                assert_eq!(response.retryable, retryable, "code {code}");
+                assert!(!response.context_overflow);
+            }
+        }
+        let overflow = streamed(&[json!({"error": {"code": 400,
+            "message": "This model's maximum context length is 10 tokens."}})]);
+        assert!(overflow.context_overflow && !overflow.retryable);
     }
 
     // --- map_finish_reason ---

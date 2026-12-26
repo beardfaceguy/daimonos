@@ -274,6 +274,20 @@ that is retried:
 The event has token counts only, never prompt or reply text. A controlled
 request (ADR-025) makes its retries inside one event.
 
+When `stop_reason` is `error`, `error_message` says what went wrong. A reply
+that ends without a finish reason broke off, so it is retried like a lost
+connection. A reply with a finish reason that Daimonos does not know is not
+retried, and the message names the reason. An error that the provider puts
+inside a reply is retried when its code is 408, 429 or 5xx, or when it has no
+such code.
+
+Two events in the log help to find out why a run failed or went in circles:
+
+| Event | Level | Meaning |
+|---|---|---|
+| `provider_error_ended_run` | `error` | A provider error ended the run, after `attempts` attempts at the last request. `error` is the message. With `context_overflow` true, an interactive session can still compact its history and go on |
+| `old_tool_results_dropped` | `warn` | `results_dropped` old tool results were removed from the context because they passed `budget_tokens`. The agent may read the same files again. To keep more, raise `tool_output.intra_turn_result_budget_tokens` |
+
 Interactive controls include Up/Down prompt history, PageUp/PageDown transcript
 scrolling, Home/End jumps, and `/help`. Pass `--no-color` for monochrome
 rendering. History and scrollback limits are configured under `[tui]`.

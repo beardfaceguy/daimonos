@@ -92,6 +92,8 @@ class FakeProvider:
                 if body.get("stream"):
                     chunk = {"choices": [{"index": 0, "delta": reply["message"],
                                           "finish_reason": reply["finish_reason"]}], "usage": usage}
+                    if "error" in reply:
+                        chunk["error"] = reply["error"]
                     chunks = [chunk]
                     if reply.get("usage_on_request"):
                         # The OpenAI rule: usage comes only when requested, in
@@ -275,6 +277,43 @@ def test_a_broken_reply_makes_the_token_totals_unknown_but_a_refused_one_does_no
     done = Harness(daimonos_binary, tmp_path / "refused", refused.port).agent("--output", "json", "go")
     assert len(refused.requests) == 2
     assert usage_counts(done) == (15, 9, 100, 5)
+
+
+def log_events(tmp_path, name):
+    lines = [line for path in sorted((tmp_path / "logs").iterdir()) for line in path.read_text().splitlines()]
+    return [event["fields"] for event in map(json.loads, lines) if event["fields"].get("event") == name]
+
+
+def unfinished(finish_reason=None, usage=None):
+    return dict(text_reply("half an answ", usage=usage), finish_reason=finish_reason)
+
+
+def test_a_reply_without_a_finish_reason_is_retried(daimonos_binary, tmp_path, fake_provider):
+    """vikunja #1875: it ended a 93-request run with an error and no message."""
+    provider = fake_provider([unfinished(usage=FULL_USAGE), text_reply("finished", usage=FULL_USAGE)])
+    done = Harness(daimonos_binary, tmp_path, provider.port).agent("--output", "json", "go")
+    assert len(provider.requests) == 2
+    # The attempt that broke off reported its tokens, so they are counted.
+    assert usage_counts(done) == (30, 18, 200, 10)
+    assert only_json_document(done.stdout)["final_text"] == "finished"
+
+
+def test_a_provider_error_that_ends_the_run_is_explained_and_logged(daimonos_binary, tmp_path, fake_provider):
+    """vikunja #1875."""
+    in_band = dict(text_reply(""), finish_reason="error",
+                   error={"code": 402, "message": "Insufficient credits"})
+    for number, (reply, expected) in enumerate([(unfinished("new_reason"), "new_reason"),
+                                                (in_band, "Insufficient credits")]):
+        case = tmp_path / str(number)
+        provider = fake_provider([reply])
+        done = Harness(daimonos_binary, case, provider.port).agent("--output", "json", "go")
+        assert done.returncode == 1, done.stderr
+        doc = only_json_document(done.stdout)
+        assert doc["stop_reason"] == "error"
+        assert expected in doc["error_message"]
+        assert len(provider.requests) == 1
+        events = log_events(case, "provider_error_ended_run")
+        assert [event["error"] for event in events] == [doc["error_message"]]
 
 
 def test_the_log_has_the_usage_of_each_reply_and_no_content(daimonos_binary, tmp_path, fake_provider):
