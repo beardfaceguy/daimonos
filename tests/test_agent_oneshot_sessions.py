@@ -3,6 +3,7 @@
 These tests run the real binary against a local OpenRouter-compatible endpoint.
 No request leaves 127.0.0.1.
 """
+import contextlib
 import json
 import shutil
 import sqlite3
@@ -263,6 +264,21 @@ def test_output_json_has_no_total_for_a_count_that_one_reply_left_out(
     done = Harness(daimonos_binary, tmp_path, provider.port).agent("--output", "json", "go")
     assert len(provider.requests) == 2
     assert usage_counts(done) == expected
+
+
+def test_the_analytics_row_has_the_token_counts_of_the_result_document(
+        daimonos_binary, tmp_path, fake_provider):
+    """vikunja #1763: the row had 5 cache writes where the document had null."""
+    provider = fake_provider(tool_then_text(FULL_USAGE, NO_CACHE_WRITES))
+    harness = Harness(daimonos_binary, tmp_path, provider.port)
+    database = tmp_path / "analytics.db"
+    harness.config.write_text(harness.config.read_text().replace(
+        "enabled=false", f'enabled=true\ndb_path="{database}"'))
+    counts = usage_counts(harness.agent("--output", "json", "go"))
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        rows = db.execute("SELECT input_tokens, output_tokens, cache_read_tokens,"
+                          " cache_write_tokens FROM agent_runs").fetchall()
+    assert rows == [counts] == [(25, 12, 130, None)]
 
 
 def test_a_broken_reply_makes_the_token_totals_unknown_but_a_refused_one_does_not(

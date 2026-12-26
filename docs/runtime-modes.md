@@ -234,10 +234,9 @@ the document.
 | `evidence` | object | `status`: `unknown`, `no_mutations`, `verified`, or `unverified` |
 | `duration_ms` | integer | Time from the start of the run function to the document. It includes the system prompt, the MCP server start, the agent loop, and the session save. It excludes the process start, the configuration, the provider setup, and the claim of the session. |
 
-`usage`, `stop_reason`, and `turns` cover this invocation only. `stop_reason`
-and `turns` have the same values as the `agent_runs` row of the run. The row has
-the same token counts, except where the document has null: the row then holds the
-sum of what was reported, or 0 (vikunja #1763).
+`usage`, `stop_reason`, and `turns` cover this invocation only, and they have
+the same values as the `agent_runs` row of the run. A token count that is null in
+the document is NULL in the row (vikunja #1763).
 
 **Token counts**
 

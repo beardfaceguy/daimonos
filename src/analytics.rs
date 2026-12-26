@@ -158,14 +158,17 @@ pub struct AgentRunRecord {
     pub oneshot_session_id: Option<String>,
     /// First 200 chars of the task (for reporting), never full task text.
     pub task_prefix: String,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
+    /// Token counts are `None` when the provider did not report them, and
+    /// are stored as NULL: an unknown count is not a measured zero (ADR-041,
+    /// vikunja #1763). `Some(0)` is a reported zero.
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
     /// Provider-reported reasoning tokens, or `None` when unavailable.
     pub reasoning_output_tokens: Option<u64>,
     /// Exact UTF-8 bytes streamed as model thinking.
     pub thinking_bytes: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
     pub stop_reason: String,
     pub turns: u32,
 }
@@ -173,10 +176,19 @@ pub struct AgentRunRecord {
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct AgentRunsSummary {
     pub total_runs: u64,
-    pub total_input_tokens: u64,
-    pub total_output_tokens: u64,
-    pub total_cache_read_tokens: u64,
-    pub total_cache_write_tokens: u64,
+    /// Each total sums the runs that reported that count. `None` when no run
+    /// in the window reported it, so an unknown total never reads as zero.
+    pub total_input_tokens: Option<u64>,
+    pub total_output_tokens: Option<u64>,
+    pub total_cache_read_tokens: Option<u64>,
+    pub total_cache_write_tokens: Option<u64>,
+    /// Runs missing at least one of the four counts above. When non-zero,
+    /// the totals cover only part of the window.
+    pub runs_with_unknown_usage: u64,
+    /// Cache reads as a share of the whole prompt, over the runs that
+    /// reported both the non-cached input and the cache-read count. `None`
+    /// when no run reported both.
+    pub cache_hit_rate_pct: Option<f64>,
 }
 
 pub struct AnalyticsStore {
@@ -191,6 +203,54 @@ pub struct AnalyticsStore {
     /// few tool calls of a session never make it to disk.
     pending_writes: Arc<AtomicUsize>,
 }
+
+/// The `agent_runs` table definition, parameterised on the table name so
+/// that the #1763 rebuild in [`relax_agent_runs_usage_not_null`] creates the
+/// same shape as a fresh database. Usage counts are nullable: NULL means the
+/// provider did not report the count (ADR-041).
+macro_rules! agent_runs_table_sql {
+    ($name:literal) => {
+        concat!(
+            "CREATE TABLE IF NOT EXISTS ",
+            $name,
+            " (
+    id INTEGER PRIMARY KEY,
+    timestamp TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    external_session_id TEXT,
+    task_prefix TEXT NOT NULL,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    reasoning_output_tokens INTEGER,
+    thinking_bytes INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    stop_reason TEXT NOT NULL,
+    turns INTEGER NOT NULL DEFAULT 0,
+    oneshot_session_id TEXT
+);"
+        )
+    };
+}
+
+const AGENT_RUNS_INDEXES_SQL: &str = "
+CREATE INDEX IF NOT EXISTS idx_ar_timestamp ON agent_runs(timestamp);
+CREATE INDEX IF NOT EXISTS idx_ar_session ON agent_runs(session_id);
+";
+
+/// Every `agent_runs` column, in table order, for copying rows between the
+/// old and the rebuilt table.
+const AGENT_RUNS_COLUMNS: &str = "id, timestamp, session_id, external_session_id, task_prefix,
+    input_tokens, output_tokens, reasoning_output_tokens, thinking_bytes,
+    cache_read_tokens, cache_write_tokens, stop_reason, turns, oneshot_session_id";
+
+/// The usage columns that 0.2.5 and earlier declared `NOT NULL`.
+const AGENT_RUNS_USAGE_COLUMNS: [&str; 4] = [
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+];
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS tool_calls (
@@ -213,24 +273,6 @@ CREATE TABLE IF NOT EXISTS tool_calls (
 CREATE INDEX IF NOT EXISTS idx_tc_timestamp ON tool_calls(timestamp);
 CREATE INDEX IF NOT EXISTS idx_tc_tool ON tool_calls(tool_name);
 CREATE INDEX IF NOT EXISTS idx_tc_session ON tool_calls(session_id);
-CREATE TABLE IF NOT EXISTS agent_runs (
-    id INTEGER PRIMARY KEY,
-    timestamp TEXT NOT NULL,
-    session_id TEXT NOT NULL,
-    external_session_id TEXT,
-    task_prefix TEXT NOT NULL,
-    input_tokens INTEGER NOT NULL,
-    output_tokens INTEGER NOT NULL,
-    reasoning_output_tokens INTEGER,
-    thinking_bytes INTEGER NOT NULL DEFAULT 0,
-    cache_read_tokens INTEGER NOT NULL,
-    cache_write_tokens INTEGER NOT NULL,
-    stop_reason TEXT NOT NULL,
-    turns INTEGER NOT NULL DEFAULT 0,
-    oneshot_session_id TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_ar_timestamp ON agent_runs(timestamp);
-CREATE INDEX IF NOT EXISTS idx_ar_session ON agent_runs(session_id);
 ";
 
 /// Idempotently bring an existing analytics DB up to the current schema.
@@ -264,7 +306,64 @@ fn migrate_schema(conn: &Connection) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    relax_agent_runs_usage_not_null(conn)
+}
+
+/// Vikunja #1763: through 0.2.5, `agent_runs` declared its usage counts
+/// `NOT NULL`, so a count the provider never reported was stored as `0`.
+/// SQLite cannot drop a `NOT NULL` constraint in place, so a table that
+/// still carries one is rebuilt: create the nullable shape, copy every row,
+/// swap the tables, and recreate the indexes, in one transaction.
+///
+/// Rows written before the rebuild keep their stored values. Their zeros
+/// may be unknowns, but nothing recorded which, so they cannot be told
+/// apart now.
+fn relax_agent_runs_usage_not_null(conn: &Connection) -> Result<(), String> {
+    // Cheap check first, so an up-to-date database never takes a write lock.
+    let schema_err = |e: rusqlite::Error| format!("agent_runs schema: {e}");
+    if !agent_runs_usage_is_not_null(conn).map_err(schema_err)? {
+        return Ok(());
+    }
+    // Two processes can open the same database at once. The write lock
+    // serialises them, and the check is repeated under it so the second one
+    // finds the table already rebuilt.
+    let rebuild = format!(
+        "DROP TABLE IF EXISTS agent_runs_1763;
+         {create}
+         INSERT INTO agent_runs_1763 ({cols}) SELECT {cols} FROM agent_runs;
+         DROP TABLE agent_runs;
+         ALTER TABLE agent_runs_1763 RENAME TO agent_runs;
+         {indexes}",
+        create = agent_runs_table_sql!("agent_runs_1763"),
+        cols = AGENT_RUNS_COLUMNS,
+        indexes = AGENT_RUNS_INDEXES_SQL,
+    );
+    let result = conn.execute_batch("BEGIN IMMEDIATE").and_then(|()| {
+        if agent_runs_usage_is_not_null(conn)? {
+            conn.execute_batch(&rebuild)?;
+        }
+        conn.execute_batch("COMMIT")
+    });
+    result.map_err(|e| {
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        format!("agent_runs usage NULL migration: {e}")
+    })
+}
+
+/// Whether any `agent_runs` usage column still carries the pre-#1763
+/// `NOT NULL` constraint.
+fn agent_runs_usage_is_not_null(conn: &Connection) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare("SELECT name, \"notnull\" FROM pragma_table_info('agent_runs')")?;
+    let columns = stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(columns
+        .iter()
+        .any(|(name, not_null)| *not_null && AGENT_RUNS_USAGE_COLUMNS.contains(&name.as_str())))
 }
 
 // SQLite can return BUSY immediately when two new connections both request WAL.
@@ -312,6 +411,8 @@ impl AnalyticsStore {
         configure_analytics_connection(&conn)?;
 
         conn.execute_batch(SCHEMA_SQL)
+            .and_then(|()| conn.execute_batch(agent_runs_table_sql!("agent_runs")))
+            .and_then(|()| conn.execute_batch(AGENT_RUNS_INDEXES_SQL))
             .map_err(|e| format!("schema migration: {e}"))?;
 
         migrate_schema(&conn)?;
@@ -454,12 +555,12 @@ impl AnalyticsStore {
                 self.session_id,
                 rec.external_session_id.as_deref(),
                 rec.task_prefix,
-                rec.input_tokens as i64,
-                rec.output_tokens as i64,
+                rec.input_tokens.map(|value| value as i64),
+                rec.output_tokens.map(|value| value as i64),
                 rec.reasoning_output_tokens.map(|value| value as i64),
                 rec.thinking_bytes as i64,
-                rec.cache_read_tokens as i64,
-                rec.cache_write_tokens as i64,
+                rec.cache_read_tokens.map(|value| value as i64),
+                rec.cache_write_tokens.map(|value| value as i64),
                 rec.stop_reason,
                 rec.turns as i32,
                 rec.oneshot_session_id.as_deref(),
@@ -472,20 +573,42 @@ impl AnalyticsStore {
         let cutoff = Utc::now() - chrono::Duration::days(days as i64);
         let cutoff_str = cutoff.to_rfc3339();
         db.query_row(
-            "SELECT COALESCE(COUNT(*), 0),
-                    COALESCE(SUM(input_tokens), 0),
-                    COALESCE(SUM(output_tokens), 0),
-                    COALESCE(SUM(cache_read_tokens), 0),
-                    COALESCE(SUM(cache_write_tokens), 0)
+            // SUM skips NULLs and is NULL when every row is NULL, which is
+            // what keeps an unreported total unknown (#1763).
+            "SELECT COUNT(*),
+                    SUM(input_tokens),
+                    SUM(output_tokens),
+                    SUM(cache_read_tokens),
+                    SUM(cache_write_tokens),
+                    COALESCE(SUM(input_tokens IS NULL OR output_tokens IS NULL
+                                 OR cache_read_tokens IS NULL
+                                 OR cache_write_tokens IS NULL), 0),
+                    SUM(CASE WHEN input_tokens IS NOT NULL
+                             THEN cache_read_tokens END),
+                    SUM(CASE WHEN cache_read_tokens IS NOT NULL
+                             THEN input_tokens + cache_read_tokens END)
              FROM agent_runs WHERE timestamp >= ?1",
             params![cutoff_str],
             |row| {
+                let count = |i: usize| -> rusqlite::Result<Option<u64>> {
+                    Ok(row.get::<_, Option<i64>>(i)?.map(|v| v as u64))
+                };
+                let hit_reads = count(6)?;
+                let hit_prompt = count(7)?;
+                let cache_hit_rate_pct = match (hit_reads, hit_prompt) {
+                    (Some(reads), Some(prompt)) if prompt > 0 => {
+                        Some(reads as f64 / prompt as f64 * 100.0)
+                    }
+                    _ => None,
+                };
                 Ok(AgentRunsSummary {
                     total_runs: row.get::<_, i64>(0)? as u64,
-                    total_input_tokens: row.get::<_, i64>(1)? as u64,
-                    total_output_tokens: row.get::<_, i64>(2)? as u64,
-                    total_cache_read_tokens: row.get::<_, i64>(3)? as u64,
-                    total_cache_write_tokens: row.get::<_, i64>(4)? as u64,
+                    total_input_tokens: count(1)?,
+                    total_output_tokens: count(2)?,
+                    total_cache_read_tokens: count(3)?,
+                    total_cache_write_tokens: count(4)?,
+                    runs_with_unknown_usage: row.get::<_, i64>(5)? as u64,
+                    cache_hit_rate_pct,
                 })
             },
         )
@@ -711,21 +834,27 @@ impl AnalyticsStore {
         if let Ok(ar) = self.agent_runs_summary(days) {
             if ar.total_runs > 0 {
                 out.push_str(&format!("\n=== Agent Runs (last {days} days) ===\n"));
+                let shown = |total: Option<u64>| {
+                    total.map_or_else(|| "unknown".to_string(), |n| n.to_string())
+                };
                 out.push_str(&format!(
                     "  Runs: {}  Input: {}  Output: {}  Cache read: {}  Cache write: {}\n",
                     ar.total_runs,
-                    ar.total_input_tokens,
-                    ar.total_output_tokens,
-                    ar.total_cache_read_tokens,
-                    ar.total_cache_write_tokens,
+                    shown(ar.total_input_tokens),
+                    shown(ar.total_output_tokens),
+                    shown(ar.total_cache_read_tokens),
+                    shown(ar.total_cache_write_tokens),
                 ));
-                let denominator = ar.total_input_tokens + ar.total_cache_read_tokens;
-                let hit_rate = if denominator > 0 {
-                    ar.total_cache_read_tokens as f64 / denominator as f64 * 100.0
-                } else {
-                    0.0
-                };
-                out.push_str(&format!("  Cache hit rate: {hit_rate:.1}%\n"));
+                if ar.runs_with_unknown_usage > 0 {
+                    out.push_str(&format!(
+                        "  {} run(s) left a count out; each total covers the runs that reported it\n",
+                        ar.runs_with_unknown_usage
+                    ));
+                }
+                match ar.cache_hit_rate_pct {
+                    Some(rate) => out.push_str(&format!("  Cache hit rate: {rate:.1}%\n")),
+                    None => out.push_str("  Cache hit rate: unknown\n"),
+                }
             }
         }
 
@@ -1368,12 +1497,12 @@ mod tests {
             oneshot_session_id: None,
             external_session_id: None,
             task_prefix: "test task".into(),
-            input_tokens: 1000,
-            output_tokens: 500,
+            input_tokens: Some(1000),
+            output_tokens: Some(500),
             reasoning_output_tokens: None,
             thinking_bytes: 0,
-            cache_read_tokens: 200,
-            cache_write_tokens: 100,
+            cache_read_tokens: Some(200),
+            cache_write_tokens: Some(100),
             stop_reason: "end_turn".into(),
             turns: 3,
         }
@@ -1396,12 +1525,12 @@ mod tests {
         let (_dir, store) = test_store();
         store.record_agent_run(&AgentRunRecord {
             oneshot_session_id: None,
-            input_tokens: 1111,
-            output_tokens: 2222,
+            input_tokens: Some(1111),
+            output_tokens: Some(2222),
             reasoning_output_tokens: Some(77),
             thinking_bytes: 88,
-            cache_read_tokens: 333,
-            cache_write_tokens: 44,
+            cache_read_tokens: Some(333),
+            cache_write_tokens: Some(44),
             ..sample_agent_run()
         });
 
@@ -1507,27 +1636,28 @@ mod tests {
         let (_dir, store) = test_store();
         store.record_agent_run(&AgentRunRecord {
             oneshot_session_id: None,
-            input_tokens: 1000,
-            output_tokens: 500,
-            cache_read_tokens: 200,
-            cache_write_tokens: 100,
+            input_tokens: Some(1000),
+            output_tokens: Some(500),
+            cache_read_tokens: Some(200),
+            cache_write_tokens: Some(100),
             ..sample_agent_run()
         });
         store.record_agent_run(&AgentRunRecord {
             oneshot_session_id: None,
-            input_tokens: 2000,
-            output_tokens: 1000,
-            cache_read_tokens: 400,
-            cache_write_tokens: 200,
+            input_tokens: Some(2000),
+            output_tokens: Some(1000),
+            cache_read_tokens: Some(400),
+            cache_write_tokens: Some(200),
             ..sample_agent_run()
         });
 
         let summary = store.agent_runs_summary(30).unwrap();
         assert_eq!(summary.total_runs, 2);
-        assert_eq!(summary.total_input_tokens, 3000);
-        assert_eq!(summary.total_output_tokens, 1500);
-        assert_eq!(summary.total_cache_read_tokens, 600);
-        assert_eq!(summary.total_cache_write_tokens, 300);
+        assert_eq!(summary.total_input_tokens, Some(3000));
+        assert_eq!(summary.total_output_tokens, Some(1500));
+        assert_eq!(summary.total_cache_read_tokens, Some(600));
+        assert_eq!(summary.total_cache_write_tokens, Some(300));
+        assert_eq!(summary.runs_with_unknown_usage, 0);
     }
 
     #[test]
@@ -1535,8 +1665,9 @@ mod tests {
         let (_dir, store) = test_store();
         let summary = store.agent_runs_summary(30).unwrap();
         assert_eq!(summary.total_runs, 0);
-        assert_eq!(summary.total_input_tokens, 0);
-        assert_eq!(summary.total_output_tokens, 0);
+        assert_eq!(summary.total_input_tokens, None);
+        assert_eq!(summary.total_output_tokens, None);
+        assert_eq!(summary.cache_hit_rate_pct, None);
     }
 
     #[test]
@@ -1557,8 +1688,8 @@ mod tests {
         let (_dir, store) = test_store();
         store.record_agent_run(&AgentRunRecord {
             oneshot_session_id: None,
-            input_tokens: 800,
-            cache_read_tokens: 200,
+            input_tokens: Some(800),
+            cache_read_tokens: Some(200),
             ..sample_agent_run()
         });
 
@@ -1595,6 +1726,218 @@ mod tests {
         let store2 = AnalyticsStore::new(&db_path, 90).unwrap();
         let summary = store2.agent_runs_summary(30).unwrap();
         assert_eq!(summary.total_runs, 1, "agent run must survive DB reopen");
+    }
+
+    // --- unknown usage is not a measured zero (#1763, ADR-041) ---
+
+    fn unreported_usage_run() -> AgentRunRecord {
+        AgentRunRecord {
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            ..sample_agent_run()
+        }
+    }
+
+    fn stored_usage(store: &AnalyticsStore) -> Vec<[Option<i64>; 4]> {
+        let db = store.db_lock();
+        let mut stmt = db
+            .prepare(
+                "SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+                 FROM agent_runs ORDER BY id",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn record_agent_run_stores_unreported_usage_as_null() {
+        let (_dir, store) = test_store();
+        store.record_agent_run(&unreported_usage_run());
+        store.record_agent_run(&AgentRunRecord {
+            input_tokens: Some(0),
+            output_tokens: Some(0),
+            cache_read_tokens: Some(0),
+            cache_write_tokens: Some(0),
+            ..sample_agent_run()
+        });
+
+        assert_eq!(
+            stored_usage(&store),
+            vec![[None; 4], [Some(0); 4]],
+            "an unreported count must be NULL and a reported zero must be 0"
+        );
+    }
+
+    #[test]
+    fn not_null_usage_columns_are_relaxed_on_an_existing_db() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("pre_1763.db");
+        {
+            // The agent_runs shape shipped through 0.2.5: usage NOT NULL.
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE agent_runs (
+                    id INTEGER PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    external_session_id TEXT,
+                    task_prefix TEXT NOT NULL,
+                    input_tokens INTEGER NOT NULL,
+                    output_tokens INTEGER NOT NULL,
+                    reasoning_output_tokens INTEGER,
+                    thinking_bytes INTEGER NOT NULL DEFAULT 0,
+                    cache_read_tokens INTEGER NOT NULL,
+                    cache_write_tokens INTEGER NOT NULL,
+                    stop_reason TEXT NOT NULL,
+                    turns INTEGER NOT NULL DEFAULT 0,
+                    oneshot_session_id TEXT
+                );
+                CREATE INDEX idx_ar_timestamp ON agent_runs(timestamp);
+                CREATE INDEX idx_ar_session ON agent_runs(session_id);
+                INSERT INTO agent_runs (
+                    timestamp, session_id, external_session_id, task_prefix,
+                    input_tokens, output_tokens, reasoning_output_tokens,
+                    thinking_bytes, cache_read_tokens, cache_write_tokens,
+                    stop_reason, turns, oneshot_session_id
+                ) VALUES (
+                    '2026-12-01T00:00:00Z', 'old', 'ext-old', 'legacy',
+                    10, 5, 2, 7, 3, 1, 'end_turn', 4, 'oneshot-old'
+                );",
+            )
+            .unwrap();
+        }
+
+        let store = AnalyticsStore::new(&db_path, 90).unwrap();
+        store.record_agent_run(&unreported_usage_run());
+
+        assert_eq!(
+            stored_usage(&store),
+            vec![[Some(10), Some(5), Some(3), Some(1)], [None; 4]],
+            "the legacy row must survive and the new row must hold NULLs"
+        );
+        let db = store.db_lock();
+        let legacy: (String, String, Option<i64>, i64, String, i64, String) = db
+            .query_row(
+                "SELECT session_id, external_session_id, reasoning_output_tokens,
+                        thinking_bytes, stop_reason, turns, oneshot_session_id
+                 FROM agent_runs WHERE task_prefix = 'legacy'",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            legacy,
+            (
+                "old".into(),
+                "ext-old".into(),
+                Some(2),
+                7,
+                "end_turn".into(),
+                4,
+                "oneshot-old".into()
+            )
+        );
+        let indexes: Vec<String> = db
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'index' AND tbl_name = 'agent_runs' ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(indexes, vec!["idx_ar_session", "idx_ar_timestamp"]);
+    }
+
+    #[test]
+    fn relaxing_not_null_usage_columns_is_idempotent() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("reopen_1763.db");
+        {
+            let store = AnalyticsStore::new(&db_path, 90).unwrap();
+            store.record_agent_run(&unreported_usage_run());
+        }
+        let store = AnalyticsStore::new(&db_path, 90).unwrap();
+        store.record_agent_run(&sample_agent_run());
+        assert_eq!(
+            stored_usage(&store),
+            vec![[None; 4], [Some(1000), Some(500), Some(200), Some(100)]]
+        );
+    }
+
+    #[test]
+    fn agent_runs_summary_leaves_unknown_usage_unknown() {
+        let (_dir, store) = test_store();
+        store.record_agent_run(&unreported_usage_run());
+
+        let summary = store.agent_runs_summary(30).unwrap();
+        assert_eq!(summary.total_runs, 1);
+        assert_eq!(summary.runs_with_unknown_usage, 1);
+        assert_eq!(summary.total_input_tokens, None);
+        assert_eq!(summary.total_output_tokens, None);
+        assert_eq!(summary.total_cache_read_tokens, None);
+        assert_eq!(summary.total_cache_write_tokens, None);
+        assert_eq!(summary.cache_hit_rate_pct, None);
+    }
+
+    #[test]
+    fn cache_hit_rate_counts_only_runs_that_reported_the_split() {
+        let (_dir, store) = test_store();
+        // 200 / (800 + 200) = 20%.
+        store.record_agent_run(&AgentRunRecord {
+            input_tokens: Some(800),
+            cache_read_tokens: Some(200),
+            ..sample_agent_run()
+        });
+        // A prompt with no reported cache split must not dilute the rate.
+        store.record_agent_run(&AgentRunRecord {
+            input_tokens: Some(9000),
+            cache_read_tokens: None,
+            ..sample_agent_run()
+        });
+
+        let summary = store.agent_runs_summary(30).unwrap();
+        assert_eq!(summary.runs_with_unknown_usage, 1);
+        assert_eq!(summary.total_input_tokens, Some(9800));
+        assert_eq!(summary.total_cache_read_tokens, Some(200));
+        assert_eq!(summary.cache_hit_rate_pct, Some(20.0));
+    }
+
+    #[test]
+    fn stats_report_says_unknown_instead_of_zero() {
+        let (_dir, store) = test_store();
+        store.record_agent_run(&unreported_usage_run());
+
+        let report = store.format_stats_report_filtered(30, None);
+        assert!(
+            report.contains(
+                "Input: unknown  Output: unknown  Cache read: unknown  Cache write: unknown"
+            ),
+            "unknown totals must read as unknown: {report}"
+        );
+        assert!(report.contains("Cache hit rate: unknown"), "{report}");
+        assert!(
+            report
+                .contains("1 run(s) left a count out; each total covers the runs that reported it"),
+            "{report}"
+        );
+        assert!(!report.contains("0.0%"), "{report}");
     }
 
     #[test]
