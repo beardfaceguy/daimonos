@@ -7,6 +7,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import time
 
 import pytest
 
@@ -17,6 +18,8 @@ echo "cargo $* | $RUSTFLAGS | $CARGO_PROFILE_RELEASE_LTO | $CARGO_PROFILE_RELEAS
 echo "${DAIMONOS_SOURCE_COMMIT-unset} ${CARGO_BUILD_TARGET-unset}" > "$CALLS.env"
 [ -z "${CARGO_FAILS:-}" ] || exit 101
 [ -z "${CARGO_BUILDS_ELSEWHERE:-}" ] || exit 0
+/bin/sleep "${CARGO_SECS:-0}"
+[ -z "${CARGO_FAILS_LATE:-}" ] || exit 101
 mkdir -p target/native/release
 printf '#!/bin/sh\\necho daimonos new\\n' > target/native/release/daimonos
 chmod +x target/native/release/daimonos
@@ -153,18 +156,80 @@ def test_a_failed_build_changes_nothing(setup):
     assert len(setup.calls) == 1
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root can write anywhere")
-def test_a_refused_sudo_leaves_konzern_alone(setup):
-    setup.add_konzern()
+@pytest.fixture
+def root_owned(setup):
+    """The install folder needs sudo, like /usr/local/bin."""
+    if os.geteuid() == 0:
+        pytest.skip("root can write anywhere")
     setup.dest.parent.chmod(0o555)
+    yield setup
+    setup.dest.parent.chmod(0o755)
+
+
+def left_running(setup):
+    """The processes that a run started and that still exist."""
+    marker = f"CALLS={setup.calls_file}".encode()
+    found = []
+    for process in pathlib.Path("/proc").glob("[0-9]*"):
+        try:
+            if marker in (process / "environ").read_bytes().split(b"\0"):
+                found.append((process / "cmdline").read_bytes())
+        except OSError:
+            pass  # it ended, or belongs to another user
+    return found
+
+
+def test_sudo_is_asked_before_the_build(root_owned):
+    done = root_owned.run()
+    assert done.returncode == 0, done.stderr
+    assert root_owned.calls[0] == "sudo -v"
+    assert root_owned.calls[1].startswith("cargo ")
+    assert root_owned.calls[2].startswith("sudo sh -c")
+
+
+def test_a_konzern_folder_that_needs_sudo_also_asks_first(setup):
+    if os.geteuid() == 0:
+        pytest.skip("root can write anywhere")
+    setup.add_konzern()
+    setup.harness.parent.chmod(0o555)
     try:
-        done = setup.run(SUDO_EXIT="1")
+        done = setup.run()
     finally:
-        setup.dest.parent.chmod(0o755)
-    assert done.returncode != 0
-    assert setup.calls[1].startswith("sudo ")
-    assert setup.dest.read_text() == "old installed\n"
-    assert setup.harness.read_text() == "old harness\n"
+        setup.harness.parent.chmod(0o755)
+    assert done.returncode == 0, done.stderr
+    assert setup.calls[0] == "sudo -v"
+
+
+def test_a_refused_sudo_stops_before_the_build(root_owned):
+    root_owned.add_konzern()
+    done = root_owned.run(SUDO_EXIT="1")
+    assert done.returncode != 0 and "sudo" in done.stderr
+    assert root_owned.calls == ["sudo -v"]
+    assert root_owned.dest.read_text() == "old installed\n"
+    assert root_owned.harness.read_text() == "old harness\n"
+
+
+@pytest.mark.parametrize("fails", ["", "1"])
+def test_sudo_stays_approved_only_while_the_script_runs(root_owned, tmp_path, fails):
+    # The script waits half a minute between refreshes. Here `sleep` is short.
+    fake = tmp_path / "tools" / "sleep"
+    fake.write_text("#!/bin/sh\nexec /bin/sleep 0.05\n")
+    fake.chmod(0o755)
+    done = root_owned.run(CARGO_SECS="1", CARGO_FAILS_LATE=fails)
+    assert (done.returncode != 0) == bool(fails), done.stderr
+    # -n: a refresh never asks for the password in the middle of the build.
+    assert root_owned.calls.count("sudo -n -v") > 1
+    calls = len(root_owned.calls)
+    time.sleep(0.3)
+    assert len(root_owned.calls) == calls
+
+
+def test_nothing_keeps_running_after_the_script(root_owned):
+    assert root_owned.run(CARGO_SECS="0.3").returncode == 0
+    deadline = time.monotonic() + 5
+    while left_running(root_owned) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert left_running(root_owned) == []
 
 
 def test_a_failed_pin_keeps_its_exit_code_and_says_what_to_do(setup):

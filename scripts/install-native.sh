@@ -19,7 +19,9 @@
 #   KONZERN_DIR            Konzern checkout (default: `konzern` beside this
 #                          repository; skipped when that has no konzern.toml)
 #   DAIMONOS_INSTALL_PATH  where to install (default: /usr/local/bin/daimonos;
-#                          asks for sudo when that folder is not writable)
+#                          needs sudo when that folder is not writable)
+#
+# When sudo is needed, it asks for the password before the build starts.
 
 set -euo pipefail
 
@@ -59,6 +61,28 @@ PY
   [[ -n "$harness" ]] || die "$konzern/konzern.toml has no [harness] binary"
 fi
 
+needs_sudo() { [[ ! -w "$(dirname "$1")" ]]; }
+
+# The build takes minutes, and a password prompt after it is easy to miss. Ask
+# now. Sudo forgets an approval after a few minutes, so refresh it until this
+# script ends. The password itself stays inside sudo.
+if needs_sudo "$dest" || { [[ -n "$harness" ]] && needs_sudo "$harness"; }; then
+  echo "Installing needs sudo. It asks now, so that the build can run unattended."
+  sudo -v || die "sudo did not approve, so nothing was built"
+  (
+    trap 'kill "${nap:-}" 2>/dev/null; exit 0' TERM
+    while :; do
+      sleep 30 &
+      nap=$!
+      wait "$nap"
+      # $$ is the script, not this subshell: stop also when it was killed.
+      kill -0 "$$" && sudo -n -v || exit 0
+    done
+  ) </dev/null >/dev/null 2>&1 &
+  refresher=$!
+  trap 'kill "$refresher" 2>/dev/null || :' EXIT
+fi
+
 echo "Building $(git describe --always --dirty --all --long 2>/dev/null || echo 'this checkout') for this CPU"
 # `daimonos --version` reports this commit. A checkout with a build.rs (#1764)
 # works it out there, and refuses a supplied commit that ends in `-dirty`.
@@ -83,7 +107,7 @@ CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
 # file and nobody can start a half-written one.
 place() {
   local to="$1" run=()
-  [[ -w "$(dirname "$to")" ]] || run=(sudo)
+  if needs_sudo "$to"; then run=(sudo); fi
   "${run[@]}" sh -c '
     set -e
     if [ -e "$2" ] && ! cmp -s "$1" "$2"; then cp -p "$2" "$2.previous"; fi
