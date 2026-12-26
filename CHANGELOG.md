@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-25
+
 ### Changed
 
 - Daimonos starts faster: about 90 ms instead of 210 ms on a laptop with all
