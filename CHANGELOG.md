@@ -7,6 +7,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- When an ACP session changed to the next model of `DAIMONOS_AGENT_MODELS`
+  after a provider failure, the request to that model had an empty assistant
+  message at the end, which a provider can reject. The message is now dropped.
+  This affected the `openrouter` provider (vikunja #1882).
+
 ## [0.2.5] - 2026-12-25
 
 ### Fixed

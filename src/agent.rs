@@ -326,6 +326,30 @@ impl Default for ProviderRetryConfig {
     }
 }
 
+/// The history to send after a failed attempt, to the same model or to a backup
+/// model. The attempt's assistant message is the last one in `messages`.
+///
+/// Partial content stays, because the user already watched it stream. An empty
+/// message is dropped: providers reject empty assistant content (vikunja #1882).
+///
+/// The history then ends on a user turn. A truncated tool call gets its
+/// synthetic tool_result from `close_orphan_tool_calls`, and partial text gets
+/// the resume nudge.
+fn history_after_failed_attempt(mut messages: Vec<Message>) -> Vec<Message> {
+    if messages
+        .last()
+        .is_some_and(|m| m.role == Role::Assistant && m.content.is_empty())
+    {
+        messages.pop();
+    }
+    let text_only = !has_orphan_tool_calls(&messages);
+    messages = close_orphan_tool_calls(messages);
+    if text_only && messages.last().is_some_and(|m| m.role == Role::Assistant) {
+        messages.push(Message::user(ERROR_RESUME_NUDGE));
+    }
+    messages
+}
+
 /// The next model to try after `active` in an ordered failover chain, or `None`
 /// when `active` is the last entry (or absent from the chain).
 ///
@@ -1638,6 +1662,10 @@ async fn run_inner(
                         resp.error_message.as_deref().unwrap_or("unknown")
                     ));
                 }
+                messages = history_after_failed_attempt(messages);
+                if let Some(journal) = &journal {
+                    journal.checkpoint(&messages).await;
+                }
                 failover_model = Some(to);
                 continue;
             }
@@ -1678,26 +1706,7 @@ async fn run_inner(
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                // The errored attempt's assistant message was pushed above.
-                // Keep partial content — it is a valid continuation seed and
-                // the user already watched it stream — but drop an empty husk:
-                // providers reject empty assistant content.
-                if messages
-                    .last()
-                    .is_some_and(|m| m.role == Role::Assistant && m.content.is_empty())
-                {
-                    messages.pop();
-                }
-                // Restore role alternation: a truncated tool call gets its
-                // synthetic tool_result from `close_orphan_tool_calls`; a
-                // trailing partial text turn gets the resume nudge. Either way
-                // the history ends on a user turn, so thinking/prefill
-                // constraints are untouched.
-                let text_only = !has_orphan_tool_calls(&messages);
-                messages = close_orphan_tool_calls(messages);
-                if text_only && messages.last().is_some_and(|m| m.role == Role::Assistant) {
-                    messages.push(Message::user(ERROR_RESUME_NUDGE));
-                }
+                messages = history_after_failed_attempt(messages);
                 if let Some(journal) = &journal {
                     journal.checkpoint(&messages).await;
                 }
@@ -4078,6 +4087,64 @@ mod tests {
             vec!["model-a", "model-a", "model-b", "model-b", "model-c"],
             "should exhaust each model's retries before advancing"
         );
+    }
+
+    /// vikunja #1882: the failed attempt left an empty assistant message, and
+    /// the backup model got it with the conversation. Providers reject that.
+    #[tokio::test]
+    async fn a_backup_model_gets_the_same_messages_as_the_failed_model() {
+        struct HistoryProbe {
+            seen: Mutex<Vec<(String, String)>>,
+        }
+        #[async_trait]
+        impl LlmProvider for HistoryProbe {
+            async fn complete(&self, ctx: &Context, opts: &CompleteOpts) -> LlmResponse {
+                let history = format!("{:?}", ctx.messages);
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((opts.model.clone(), history));
+                if opts.model == "model-c" {
+                    end_turn_resp_with_text("answer")
+                } else {
+                    LlmResponse::retryable_error("API 529: overloaded")
+                }
+            }
+        }
+        let provider = HistoryProbe {
+            seen: Mutex::new(Vec::new()),
+        };
+        let config = AgentConfig {
+            opts: CompleteOpts {
+                model: "model-a".into(),
+                ..CompleteOpts::default()
+            },
+            provider_retry: ProviderRetryConfig {
+                max_attempts: 0,
+                base_delay: std::time::Duration::ZERO,
+                failover_models: vec!["model-a".into(), "model-b".into(), "model-c".into()],
+            },
+            ..AgentConfig::default()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let result = run(
+            &provider,
+            shared(session_in(dir.path())),
+            vec![Message::user("hi")],
+            &config,
+        )
+        .await;
+
+        assert_eq!(result.stop_reason, StopReason::EndTurn);
+        let seen = provider.seen.lock().unwrap().clone();
+        let models: Vec<&str> = seen.iter().map(|(model, _)| model.as_str()).collect();
+        assert_eq!(models, ["model-a", "model-b", "model-c"]);
+        assert_eq!(seen[1].1, seen[0].1, "model-b");
+        assert_eq!(seen[2].1, seen[0].1, "model-c");
+        // The saved conversation has only the prompt and the answer.
+        assert_eq!(result.messages.len(), 2, "{:?}", result.messages);
+        assert_eq!(last_assistant_text(&result.messages), "answer");
     }
 
     /// Fails the first `failures` calls with a transient error, then succeeds.
