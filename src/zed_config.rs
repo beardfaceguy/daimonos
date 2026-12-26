@@ -84,10 +84,11 @@ fn settings_path(override_path: Option<&str>) -> Option<PathBuf> {
     if let Some(path) = override_path {
         return Some(PathBuf::from(path));
     }
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(base.join("zed").join("settings.json"))
+    Some(
+        crate::paths::config_dir()?
+            .join("zed")
+            .join("settings.json"),
+    )
 }
 
 /// Map the `context_servers` object of a parsed Zed settings document to

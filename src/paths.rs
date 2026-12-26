@@ -2,9 +2,25 @@
 
 use std::path::PathBuf;
 
-/// User home directory from `$HOME`.
+/// User home directory from `$HOME`. Resolve it only here: a unit test then
+/// gets the home of the test run, not the real one (vikunja #1619).
+#[cfg(not(test))]
 pub(crate) fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
+}
+
+#[cfg(test)]
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    Some(crate::test_support::home().to_path_buf())
+}
+
+/// Base state directory: `$XDG_STATE_HOME`, else `$HOME/.local/state`. A unit
+/// test ignores the variable, because it names a real directory.
+pub(crate) fn state_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
+        .filter(|_| !cfg!(test))
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|home| home.join(".local/state")))
 }
 
 /// Base configuration directory: `$XDG_CONFIG_HOME`, else `$HOME/.config`.
@@ -60,6 +76,33 @@ pub(crate) fn daemon_sessions_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Vikunja #1619: `cargo test` wrote to the `~/.daimonos` of the developer.
+    #[test]
+    fn unit_tests_keep_their_state_out_of_the_real_home() {
+        let home = home_dir().unwrap();
+        assert_ne!(
+            Some(home.clone()),
+            std::env::var_os("HOME").map(PathBuf::from)
+        );
+        let cfg = crate::config::Config::default();
+        for path in [
+            state_dir(),
+            agent_sessions_dir().unwrap(),
+            oneshot_sessions_dir().unwrap(),
+            daemon_sessions_dir().unwrap(),
+            cfg.analytics.resolved_db_path(),
+            cfg.coordination.resolved_db_dir(),
+            cfg.logging.resolved_directory(),
+            crate::managed_process::artifact_directory(&cfg.process),
+        ] {
+            assert!(
+                path.starts_with(&home),
+                "{} is not in the test home",
+                path.display()
+            );
+        }
+    }
 
     #[test]
     fn path_without_tilde_is_unchanged() {

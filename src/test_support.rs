@@ -1,6 +1,41 @@
 //! Helpers shared by the unit tests of more than one module.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// The home directory of this test run: a new temporary directory, which is
+/// removed when the process ends (vikunja #1619).
+pub(crate) fn home() -> &'static Path {
+    static HOME: OnceLock<PathBuf> = OnceLock::new();
+    // A static is never dropped, so `TempDir` cannot remove the directory.
+    extern "C" fn remove() {
+        if let Some(home) = HOME.get() {
+            let _ = std::fs::remove_dir_all(home);
+        }
+    }
+    HOME.get_or_init(|| {
+        let home = tempfile::Builder::new()
+            .prefix("daimonos-test-home-")
+            .tempdir()
+            .unwrap()
+            .keep();
+        // SAFETY: `remove` is a plain function that does not unwind.
+        assert_eq!(unsafe { libc::atexit(remove) }, 0);
+        home.canonicalize().unwrap()
+    })
+}
+
+/// Environment for a test that starts the real `daimonos` binary. The child
+/// does not use the test version of `paths::home_dir`, so it needs the home of
+/// the test run in its variables.
+pub(crate) fn home_env() -> HashMap<String, String> {
+    let home = home().to_string_lossy().into_owned();
+    HashMap::from([
+        ("XDG_STATE_HOME".to_string(), format!("{home}/.local/state")),
+        ("HOME".to_string(), home),
+    ])
+}
 
 /// Write an executable script that the test then runs.
 ///

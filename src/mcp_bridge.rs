@@ -2211,7 +2211,10 @@ mod tests {
                 "-w".to_string(),
                 workspace.path().to_string_lossy().into_owned(),
             ],
-            env: HashMap::from([("SERVER_NAME".to_string(), name.to_string())]),
+            env: HashMap::from([("SERVER_NAME".to_string(), name.to_string())])
+                .into_iter()
+                .chain(crate::test_support::home_env())
+                .collect(),
         };
         let bridge = McpBridge::build(
             vec![spec("connected"), spec("skipped")],
@@ -2405,7 +2408,7 @@ mod tests {
                     "-w".to_string(),
                     workspace.path().to_string_lossy().into_owned(),
                 ],
-                env: HashMap::new(),
+                env: crate::test_support::home_env(),
             };
             let bridge = McpBridge::build(
                 vec![spec],
@@ -2449,7 +2452,7 @@ mod tests {
                 "-w".to_string(),
                 workspace.path().to_string_lossy().into_owned(),
             ],
-            env: HashMap::new(),
+            env: crate::test_support::home_env(),
         };
         let cfg = AcpMcpConfig {
             init_timeout_secs: 30,
@@ -2516,7 +2519,7 @@ mod tests {
                 "-w".to_string(),
                 workspace.path().to_string_lossy().into_owned(),
             ],
-            env: HashMap::new(),
+            env: crate::test_support::home_env(),
         };
         let pool = McpClientPool::new();
         let bridge = McpBridge::build_with_pool(
@@ -2732,7 +2735,7 @@ mod tests {
                 "-w".to_string(),
                 workspace.path().to_string_lossy().into_owned(),
             ],
-            env: HashMap::new(),
+            env: crate::test_support::home_env(),
         };
 
         let bridge = McpBridge::build(
@@ -2770,7 +2773,7 @@ mod tests {
                 "-w".to_string(),
                 workspace.path().to_string_lossy().into_owned(),
             ],
-            env: HashMap::new(),
+            env: crate::test_support::home_env(),
         };
 
         let bridge = McpBridge::build(
@@ -2806,7 +2809,7 @@ mod tests {
                 "-w".to_string(),
                 workspace.path().to_string_lossy().into_owned(),
             ],
-            env: HashMap::new(),
+            env: crate::test_support::home_env(),
         };
         let cfg = AcpMcpConfig {
             init_timeout_secs: 30,
@@ -2929,7 +2932,7 @@ mod tests {
                 "-w".to_string(),
                 workspace.path().to_string_lossy().into_owned(),
             ],
-            env: HashMap::new(),
+            env: crate::test_support::home_env(),
         };
         let cfg = AcpMcpConfig {
             init_timeout_secs: 30,
@@ -2988,7 +2991,7 @@ mod tests {
                 bin.to_string_lossy().into_owned(),
                 first_workspace.path().to_string_lossy().into_owned(),
             ],
-            env: HashMap::new(),
+            env: crate::test_support::home_env(),
         };
         let second = ServerSpec::Stdio {
             name: "duplicate".to_string(),
@@ -2998,7 +3001,7 @@ mod tests {
                 "-w".to_string(),
                 second_workspace.path().to_string_lossy().into_owned(),
             ],
-            env: HashMap::new(),
+            env: crate::test_support::home_env(),
         };
         let cfg = AcpMcpConfig {
             init_timeout_secs: 30,

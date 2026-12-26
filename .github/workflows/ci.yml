@@ -50,7 +50,13 @@ jobs:
         run: npm --version && shellcheck --version
       - name: Lint the release scripts
         run: shellcheck .github/scripts/*.sh
+      # `cargo test` builds only the test program. The tests that start the real
+      # binary skip themselves when it is missing (Vikunja #1619).
+      - run: cargo build
       - run: cargo test
+      # The runner starts with a clean home (Vikunja #1619).
+      - name: Check that the tests did not use the real home
+        run: test ! -e ~/.daimonos && test ! -e ~/.local/state/daimonos
 
   mcp-integration:
     name: MCP integration tests
@@ -69,6 +75,9 @@ jobs:
       # Four at a time, one per CPU of the runner. `loadfile` keeps the tests of
       # one file in order in one worker (Vikunja #1835).
       - run: pytest tests/ -v -n 4 --dist loadfile
+      # The runner starts with a clean home (Vikunja #1619).
+      - name: Check that the tests did not use the real home
+        run: test ! -e ~/.daimonos && test ! -e ~/.local/state/daimonos
 
   android:
     name: Android test + debug APK
