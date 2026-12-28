@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-28
+
 ### Added
 
 - The `anthropic` provider reports the thinking tokens that the API lists, as
@@ -45,10 +47,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   replies that did report it. Such a count is now NULL. An existing database is
   changed the first time this version records to it; 0.2.5 can still use it
   after that. Old rows keep their numbers, because nothing recorded which of
-  them were unknown. `daimonos --stats` prints
-  `unknown` for a total that no run reported, says how many runs left a count
-  out, and calculates the cache hit rate only from runs that reported both the
-  input and the cache reads (vikunja #1763).
+  them were unknown. `daimonos --stats` prints `unknown` for a total that no run
+  reported, says how many runs left a count out, and calculates the cache hit
+  rate only from runs that reported both the input and the cache reads
+  (vikunja #1763).
 - When an ACP session changed to the next model of `DAIMONOS_AGENT_MODELS`
   after a provider failure, the request to that model had an empty assistant
   message at the end, which a provider can reject. The message is now dropped.
