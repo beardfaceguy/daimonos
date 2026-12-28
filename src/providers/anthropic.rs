@@ -183,23 +183,65 @@ struct AnthropicUsage {
     cache_read_input_tokens: Option<u64>,
     #[serde(default)]
     cache_creation_input_tokens: Option<u64>,
+    /// The cache writes by lifetime.
+    #[serde(default)]
+    cache_creation: Value,
+    #[serde(default)]
+    output_tokens_details: Value,
+}
+
+impl AnthropicUsage {
+    /// Some gateways send only the parts when nothing was written, so parts
+    /// that are all 0 are a reported 0 (vikunja #2078).
+    fn cache_write(&self) -> Option<u64> {
+        self.cache_creation_input_tokens.or_else(|| {
+            let parts = self.cache_creation.as_object().filter(|p| !p.is_empty())?;
+            parts.values().map(Value::as_u64).sum()
+        })
+    }
+
+    /// Take over the counts that a later event of the same stream reports.
+    ///
+    /// A prompt is never empty. Prompt counts that are all 0 are therefore a
+    /// placeholder, which some gateways send in `message_start`. They are not
+    /// counts, and they do not replace any (vikunja #2078).
+    fn update(&mut self, later: AnthropicUsage) {
+        let cache_write = later.cache_write();
+        let prompt = [
+            later.input_tokens,
+            later.cache_read_input_tokens,
+            cache_write,
+        ];
+        if prompt.into_iter().flatten().any(|count| count > 0) {
+            self.input_tokens = later.input_tokens.or(self.input_tokens);
+            self.cache_read_input_tokens = later
+                .cache_read_input_tokens
+                .or(self.cache_read_input_tokens);
+            self.cache_creation_input_tokens = cache_write.or(self.cache_creation_input_tokens);
+        }
+        self.output_tokens = later.output_tokens.or(self.output_tokens);
+        if !later.output_tokens_details.is_null() {
+            self.output_tokens_details = later.output_tokens_details;
+        }
+    }
 }
 
 // --- Pure conversion helpers ---
 
 fn map_usage(raw: AnthropicUsage) -> Usage {
+    let cache_write = raw.cache_write();
     Usage {
         expected: true,
         prompt_reported: raw.input_tokens.is_some(),
         input: raw.input_tokens.unwrap_or_default(),
         output_reported: raw.output_tokens.is_some(),
         output: raw.output_tokens.unwrap_or_default(),
-        reasoning_output: None,
+        reasoning_output: raw.output_tokens_details["thinking_tokens"].as_u64(),
         thinking_bytes: 0,
         cache_read_reported: raw.cache_read_input_tokens.is_some(),
         cache_read: raw.cache_read_input_tokens.unwrap_or_default(),
-        cache_write_reported: raw.cache_creation_input_tokens.is_some(),
-        cache_write: raw.cache_creation_input_tokens.unwrap_or_default(),
+        cache_write_reported: cache_write.is_some(),
+        cache_write: cache_write.unwrap_or_default(),
     }
 }
 
@@ -271,6 +313,7 @@ fn supports_adaptive_thinking(model: &str) -> bool {
     model.starts_with("claude-opus-4")
         || model.starts_with("claude-opus-5")
         || model.starts_with("claude-sonnet-4-6")
+        || model.starts_with("claude-sonnet-5")
         || model.starts_with("claude-fable")
 }
 
@@ -596,11 +639,14 @@ impl StreamState {
         let mut events = Vec::new();
         match data["type"].as_str() {
             Some("message_start") => {
-                if let Ok(u) = serde_json::from_value(data["message"]["usage"].clone()) {
-                    self.usage = u;
-                    // A placeholder here. `message_delta` has the real count,
-                    // and a stream that ends before it reported none (#1870).
-                    self.usage.output_tokens = None;
+                if let Ok(usage) = serde_json::from_value(data["message"]["usage"].clone()) {
+                    self.usage.update(AnthropicUsage {
+                        // A placeholder here. `message_delta` has the real count,
+                        // and a stream that ends before it reported none (#1870).
+                        output_tokens: None,
+                        output_tokens_details: Value::Null,
+                        ..usage
+                    });
                 }
             }
             Some("content_block_start") => {
@@ -653,8 +699,8 @@ impl StreamState {
                 if let Some(sr) = data["delta"]["stop_reason"].as_str() {
                     self.stop_reason = Some(sr.to_string());
                 }
-                if let Some(out) = data["usage"]["output_tokens"].as_u64() {
-                    self.usage.output_tokens = Some(out);
+                if let Ok(usage) = serde_json::from_value(data["usage"].clone()) {
+                    self.usage.update(usage);
                 }
             }
             _ => {}
@@ -1072,6 +1118,7 @@ mod tests {
             output_tokens: Some(500),
             cache_read_input_tokens: Some(2_000),
             cache_creation_input_tokens: Some(100),
+            ..AnthropicUsage::default()
         };
         let u = map_usage(raw);
         assert_eq!(u.input, 1_000);
@@ -1093,6 +1140,7 @@ mod tests {
             output_tokens: Some(500),
             cache_read_input_tokens: Some(2_000),
             cache_creation_input_tokens: Some(100),
+            ..AnthropicUsage::default()
         };
         let u = map_usage(raw);
         assert_eq!(u.prompt_tokens(), 3_100);
@@ -1534,6 +1582,7 @@ mod tests {
             output_tokens: Some(22),
             cache_read_input_tokens: Some(33),
             cache_creation_input_tokens: Some(44),
+            ..AnthropicUsage::default()
         };
         let u = map_usage(raw);
         assert_eq!(
@@ -1542,6 +1591,30 @@ mod tests {
         );
         assert!(u.prompt_reported);
         assert_eq!(u.reasoning_output, None);
+    }
+
+    /// vikunja #2078: the same details in a reply that is not streamed.
+    #[test]
+    fn map_usage_reads_the_cache_and_output_details() {
+        let write =
+            |usage: Value| map_usage(serde_json::from_value(usage).unwrap()).reported_cache_write();
+        let parts = json!({"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 4});
+        assert_eq!(write(json!({"cache_creation": parts})), Some(7));
+        assert_eq!(
+            write(json!({"cache_creation": parts, "cache_creation_input_tokens": 9})),
+            Some(9),
+            "the total wins over its parts"
+        );
+        for absent in [
+            json!({}),
+            json!({"cache_creation": null}),
+            json!({"cache_creation": {}}),
+        ] {
+            assert_eq!(write(absent.clone()), None, "{absent}");
+        }
+        let detail = json!({"output_tokens": 9, "output_tokens_details": {"thinking_tokens": 5}});
+        let usage = map_usage(serde_json::from_value(detail).unwrap());
+        assert_eq!((usage.output, usage.reasoning_output), (9, Some(5)));
     }
 
     #[test]
@@ -1799,6 +1872,26 @@ mod tests {
         };
         let json = serde_json::to_value(build_request(&ctx, &opts)).unwrap();
         assert_eq!(json["max_tokens"], 32_000);
+    }
+
+    /// vikunja #2078: gateways write the version with a dot.
+    #[test]
+    fn build_request_treats_sonnet_5_as_a_thinking_model() {
+        let ctx = Context {
+            messages: vec![Message::user("hello")],
+            system: None,
+            tools: vec![],
+            stable_prefix_len: 0,
+        };
+        for model in ["claude-sonnet-5", "claude-sonnet-5-6", "claude-sonnet-5.6"] {
+            let opts = CompleteOpts {
+                model: model.to_string(),
+                ..CompleteOpts::default()
+            };
+            let json = serde_json::to_value(build_request(&ctx, &opts)).unwrap();
+            assert_eq!(json["thinking"]["type"], "adaptive", "{model}");
+            assert_eq!(json["max_tokens"], 32_000, "{model}");
+        }
     }
 
     #[test]
@@ -2273,6 +2366,93 @@ mod tests {
         whole.on_data(&json!({"type": "message_delta",
             "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 42}}));
         assert_eq!(whole.finish().usage.reported_output_tokens(), Some(42));
+    }
+
+    /// The usage of a stream with these two usage objects. `None` leaves out
+    /// `message_delta`, as in a stream that broke off.
+    fn streamed_usage(start: Value, delta: Option<Value>) -> Usage {
+        let mut state = StreamState::default();
+        state.on_data(&json!({"type": "message_start", "message": {"usage": start}}));
+        if let Some(delta) = delta {
+            state.on_data(&json!({"type": "message_delta",
+                "delta": {"stop_reason": "end_turn"}, "usage": delta}));
+        }
+        state.finish().usage
+    }
+
+    /// Input, cache reads, cache writes, output, and reasoning, as reported.
+    fn reported(usage: &Usage) -> [Option<u64>; 5] {
+        [
+            usage.reported_input_tokens(),
+            usage.reported_cache_read(),
+            usage.reported_cache_write(),
+            usage.reported_output_tokens(),
+            usage.reasoning_output,
+        ]
+    }
+
+    /// vikunja #2078: CheaperInference sends zeros first and the real counts
+    /// at the end. Both replies were recorded from its API.
+    #[test]
+    fn stream_counts_come_from_message_delta() {
+        let start = json!({"input_tokens": 0, "output_tokens": 0});
+        let write = json!({"input_tokens": 26, "output_tokens": 3,
+            "cache_creation_input_tokens": 7152,
+            "cache_creation": {"ephemeral_5m_input_tokens": 7152, "ephemeral_1h_input_tokens": 0},
+            "output_tokens_details": {"thinking_tokens": 0}, "speed": "standard"});
+        assert_eq!(
+            reported(&streamed_usage(start.clone(), Some(write))),
+            [Some(26), None, Some(7152), Some(3), Some(0)],
+            "the reply left the read count out, so it stays unknown"
+        );
+        let read = json!({"input_tokens": 26, "output_tokens": 19,
+            "cache_read_input_tokens": 7152,
+            "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+            "output_tokens_details": {"thinking_tokens": 16}, "speed": "standard"});
+        assert_eq!(
+            reported(&streamed_usage(start, Some(read))),
+            [Some(26), Some(7152), Some(0), Some(19), Some(16)],
+            "both cache_creation parts are 0, so nothing was written"
+        );
+    }
+
+    /// vikunja #2078: a prompt is never empty, so a prompt of 0 tokens is a
+    /// placeholder. It is not a count, and it does not replace one.
+    #[test]
+    fn a_placeholder_is_not_a_prompt_count() {
+        let zeros = json!({"input_tokens": 0, "output_tokens": 0,
+            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0});
+        assert_eq!(reported(&streamed_usage(zeros.clone(), None)), [None; 5]);
+        assert_eq!(
+            reported(&streamed_usage(
+                zeros.clone(),
+                Some(json!({"output_tokens": 5}))
+            )),
+            [None, None, None, Some(5), None]
+        );
+        let real = json!({"input_tokens": 0, "output_tokens": 1,
+            "cache_read_input_tokens": 900, "cache_creation_input_tokens": 0});
+        for delta in [json!({"output_tokens": 0}), zeros] {
+            assert_eq!(
+                reported(&streamed_usage(real.clone(), Some(delta))),
+                [Some(0), Some(900), Some(0), Some(0), None],
+                "an input count of 0 is real when the cache held the prompt"
+            );
+        }
+    }
+
+    /// vikunja #2078: a count in `message_delta` replaces the earlier one, and
+    /// a count that it leaves out keeps it.
+    #[test]
+    fn message_delta_replaces_only_the_counts_it_has() {
+        let start = json!({"input_tokens": 10, "output_tokens": 1,
+            "cache_read_input_tokens": 20, "cache_creation_input_tokens": 30});
+        let delta =
+            json!({"input_tokens": 11, "cache_read_input_tokens": null, "output_tokens": 5});
+        assert_eq!(
+            reported(&streamed_usage(start, Some(delta))),
+            [Some(11), Some(20), Some(30), Some(5), None]
+        );
     }
 
     #[test]
