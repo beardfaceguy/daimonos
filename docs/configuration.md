@@ -687,6 +687,11 @@ number of recent results are preserved. Large string arguments from old
 `write_file` and `edit_file` calls are truncated without changing paths or
 other metadata.
 
+Claude's signed thinking is valid only after an unchanged conversation. When an
+earlier message, the system prompt, or the tools change, the `anthropic` and
+`openrouter` providers leave out the signed thinking that came after the change.
+Claude then continues without that reasoning (vikunja #2079).
+
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `directory` | `~/.daimonos/tool-output` | Managed full-output directory; files are mode `0600` under a mode `0700` directory |

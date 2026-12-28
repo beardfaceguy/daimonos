@@ -9,6 +9,7 @@ pub mod openai;
 pub mod openrouter;
 pub(crate) mod request_trace;
 pub mod router;
+mod signed_thinking;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Role {
