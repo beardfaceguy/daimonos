@@ -19,17 +19,50 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   handoff_max_title_chars` and `handoff_max_body_chars`. The tool contract is
   now 1.2.0. See the ADR-009 amendment and `docs/features.md`.
 
+## [0.2.6] - 2026-12-28
+
+### Added
+
+- The `anthropic` provider reports the thinking tokens that the API lists, as
+  `reasoning_output_tokens` (vikunja #2078).
+
 ### Fixed
 
+- The `anthropic` provider read the input and cache counts of a streamed reply
+  only from its first event. Some gateways send zeros there and the real counts
+  in the last event. A run then reported 0 input tokens and unknown cache
+  counts. The counts of the last event are now used, and zeros in the first
+  event are no longer reported when the stream breaks off. A reply that lists
+  its cache writes only by lifetime (`cache_creation`) now has a cache write
+  count, also when it is 0 (vikunja #2078).
+- `claude-sonnet-5` models on the `anthropic` provider got the general output
+  limit of 8,192 tokens, although they think by default. They now get the limit
+  of the other thinking models, 32,000 (vikunja #2078).
+- A run with a newer Claude model could end with the error "is bound to a
+  different conversation". These models accept their signed thinking only when
+  everything before it is unchanged, but Daimonos shortens old tool calls and
+  results, compacts, and adds notices to the system prompt for one request. The
+  `anthropic` and `openrouter` providers now leave out the signed thinking that
+  such a change makes invalid. Signed thinking in a session saved by an earlier
+  version is left out once on the `anthropic` provider (vikunja #2079).
+- The summary request of compaction asked for a temperature and for no thinking,
+  which newer Claude models reject. The old turns were then dropped without a
+  summary. These settings are now left out for the models that reject them, on
+  both providers (vikunja #2079).
+- The `anthropic` provider lost `redacted_thinking` blocks. They are now sent
+  back like other thinking (vikunja #2079).
+- The `anthropic` provider counts a missing cache read as 0 when the same reply
+  reports a cache write. Without this, a run that first writes the cache through
+  CheaperInference had no total of cache reads (vikunja #2079).
 - The `agent_runs` table of `analytics.db` stored a number for a token count that
   the result document of the same run reported as `null`: `0`, or the sum of the
   replies that did report it. Such a count is now NULL. An existing database is
   changed the first time this version records to it; 0.2.5 can still use it
   after that. Old rows keep their numbers, because nothing recorded which of
-  them were unknown. `daimonos --stats` prints
-  `unknown` for a total that no run reported, says how many runs left a count
-  out, and calculates the cache hit rate only from runs that reported both the
-  input and the cache reads (vikunja #1763).
+  them were unknown. `daimonos --stats` prints `unknown` for a total that no run
+  reported, says how many runs left a count out, and calculates the cache hit
+  rate only from runs that reported both the input and the cache reads
+  (vikunja #1763).
 - When an ACP session changed to the next model of `DAIMONOS_AGENT_MODELS`
   after a provider failure, the request to that model had an empty assistant
   message at the end, which a provider can reject. The message is now dropped.

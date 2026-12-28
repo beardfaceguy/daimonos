@@ -5,6 +5,7 @@ use std::sync::Mutex as StdMutex;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+use crate::providers::signed_thinking::{accepts_temperature, always_thinks, SentPrefix};
 use crate::providers::{
     resolve_max_output, CompleteOpts, ContentBlock, Context, LlmProvider, LlmResponse, Message,
     Role, StopReason, StreamEvent, ThinkingLevel, ToolSchema, Usage,
@@ -91,8 +92,14 @@ impl OpenRouterProvider {
         Some(body)
     }
 
-    fn request_body(&self, ctx: &Context, opts: &CompleteOpts, stream: bool) -> Value {
-        let mut messages = messages_to_wire(ctx.system.as_deref(), &ctx.messages);
+    fn request_body(
+        &self,
+        ctx: &Context,
+        opts: &CompleteOpts,
+        stream: bool,
+    ) -> (Value, SentPrefix) {
+        let (messages, sent) = SentPrefix::of_request(PROVIDER_STATE, ctx);
+        let mut messages = messages_to_wire(ctx.system.as_deref(), &messages);
         if self.prompt_cache {
             if supports_explicit_prompt_cache(&opts.model) {
                 apply_prompt_cache(&mut messages);
@@ -112,9 +119,11 @@ impl OpenRouterProvider {
                 self.known_max_output(&opts.model),
                 None,
             ),
-            "reasoning": reasoning_param(&opts.thinking),
             "stream": stream,
         });
+        if opts.thinking != ThinkingLevel::Off || !always_thinks(&opts.model) {
+            body["reasoning"] = reasoning_param(&opts.thinking);
+        }
 
         if stream {
             // OpenRouter ignores this and always streams usage, but this adapter
@@ -123,13 +132,16 @@ impl OpenRouterProvider {
             // the field only when `stream` is true.
             body["stream_options"] = json!({"include_usage": true});
         }
-        if let Some(t) = opts.temperature {
+        if let Some(t) = opts
+            .temperature
+            .filter(|_| accepts_temperature(&opts.model))
+        {
             body["temperature"] = json!(t);
         }
         if !tools.is_empty() {
             body["tools"] = json!(tools);
         }
-        body
+        (body, sent)
     }
 
     /// Tell the user, once per adapter, that caching is on but this model gets
@@ -188,7 +200,7 @@ impl LlmProvider for OpenRouterProvider {
     }
 
     async fn complete(&self, ctx: &Context, opts: &CompleteOpts) -> LlmResponse {
-        let body = self.request_body(ctx, opts, false);
+        let (body, prefix) = self.request_body(ctx, opts, false);
         self.request_trace.capture(&body).await;
 
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
@@ -236,7 +248,9 @@ impl LlmProvider for OpenRouterProvider {
             return LlmResponse::error(full).with_http_status(status.as_u16());
         }
 
-        parse_response(&resp_body)
+        let mut response = parse_response(&resp_body);
+        prefix.bind(&mut response.content);
+        response
     }
 
     async fn stream(
@@ -248,7 +262,7 @@ impl LlmProvider for OpenRouterProvider {
         use eventsource_stream::Eventsource;
         use futures_util::StreamExt;
 
-        let body = self.request_body(ctx, opts, true);
+        let (body, prefix) = self.request_body(ctx, opts, true);
         self.request_trace.capture(&body).await;
 
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
@@ -326,7 +340,9 @@ impl LlmProvider for OpenRouterProvider {
             }
         }
 
-        state.finish()
+        let mut response = state.finish();
+        prefix.bind(&mut response.content);
+        response
     }
 
     async fn context_window(&self, model: &str) -> Option<u64> {
@@ -560,7 +576,8 @@ pub(crate) fn messages_to_wire(system: Option<&str>, messages: &[Message]) -> Ve
                         ContentBlock::ProviderState { provider, data }
                             if provider == PROVIDER_STATE =>
                         {
-                            if let Some(details) = data.as_array() {
+                            let details = data.get("details").unwrap_or(data);
+                            if let Some(details) = details.as_array() {
                                 reasoning_details.extend(details.iter().cloned());
                             }
                         }
@@ -780,9 +797,21 @@ fn reasoning_blocks(thinking: &str, details: Vec<Value>) -> Vec<ContentBlock> {
         blocks.push(ContentBlock::Thinking(thinking.to_string()));
     }
     if !details.is_empty() {
+        // Signed thinking is an object, which `SentPrefix` checks before it is
+        // sent again (vikunja #2079).
+        let signed = details.iter().any(|detail| {
+            detail["signature"].is_string()
+                || detail["format"]
+                    .as_str()
+                    .is_some_and(|format| format.starts_with("anthropic"))
+        });
         blocks.push(ContentBlock::ProviderState {
             provider: PROVIDER_STATE.to_string(),
-            data: Value::Array(details),
+            data: if signed {
+                json!({ "details": details })
+            } else {
+                Value::Array(details)
+            },
         });
     }
     blocks
@@ -2278,7 +2307,7 @@ mod tests {
     fn streaming_request_asks_for_usage() {
         let provider = OpenRouterProvider::new("k".into(), "http://unused".into()).unwrap();
         let opts = reasoning_opts(ThinkingLevel::Off);
-        let body = provider.request_body(&reasoning_ctx(), &opts, true);
+        let (body, _) = provider.request_body(&reasoning_ctx(), &opts, true);
         assert_eq!(body["stream_options"], json!({"include_usage": true}));
     }
 
@@ -2287,7 +2316,7 @@ mod tests {
     fn non_streaming_request_has_no_stream_options() {
         let provider = OpenRouterProvider::new("k".into(), "http://unused".into()).unwrap();
         let opts = reasoning_opts(ThinkingLevel::Off);
-        let body = provider.request_body(&reasoning_ctx(), &opts, false);
+        let (body, _) = provider.request_body(&reasoning_ctx(), &opts, false);
         assert_eq!(body["stream"], false);
         assert!(body.get("stream_options").is_none());
     }
@@ -2379,7 +2408,7 @@ mod tests {
             (ThinkingLevel::Max, json!({"effort": "max"})),
         ];
         for (level, expected) in cases {
-            let body = provider.request_body(&reasoning_ctx(), &reasoning_opts(level), true);
+            let (body, _) = provider.request_body(&reasoning_ctx(), &reasoning_opts(level), true);
             assert_eq!(body["reasoning"], expected);
         }
     }
@@ -2394,7 +2423,7 @@ mod tests {
         let (base_url, _) =
             mock_http_server("200 OK", "application/json", catalog.to_string()).await;
         let provider = OpenRouterProvider::new("k".into(), base_url).unwrap();
-        let before = provider.request_body(
+        let (before, _) = provider.request_body(
             &reasoning_ctx(),
             &reasoning_opts(ThinkingLevel::High),
             false,
@@ -2402,7 +2431,7 @@ mod tests {
         assert_eq!(before["max_tokens"], crate::providers::DEFAULT_MAX_TOKENS);
 
         assert!(provider.list_models().await.is_some());
-        let after = provider.request_body(
+        let (after, _) = provider.request_body(
             &reasoning_ctx(),
             &reasoning_opts(ThinkingLevel::High),
             false,
@@ -2492,7 +2521,7 @@ mod tests {
         match &resp.content[1] {
             ContentBlock::ProviderState { provider, data } => {
                 assert_eq!(provider, PROVIDER_STATE);
-                assert_eq!(data[0]["signature"], "sig");
+                assert_eq!(data["details"][0]["signature"], "sig");
             }
             other => panic!("expected provider state, got {other:?}"),
         }
@@ -2537,8 +2566,8 @@ mod tests {
         match &resp.content[1] {
             ContentBlock::ProviderState { data, .. } => assert_eq!(
                 data,
-                &json!([{"type": "reasoning.text", "format": "anthropic-claude-v1",
-                         "index": 0, "text": "Let me", "signature": "sig"}])
+                &json!({"details": [{"type": "reasoning.text", "format": "anthropic-claude-v1",
+                         "index": 0, "text": "Let me", "signature": "sig"}]})
             ),
             other => panic!("expected provider state, got {other:?}"),
         }
@@ -2587,5 +2616,70 @@ mod tests {
         let wire = messages_to_wire(None, &msgs);
         assert_eq!(wire[0]["reasoning_details"], details);
         assert!(!wire[0].to_string().contains("opaque"));
+    }
+
+    /// Signed Claude thinking is valid only in an unchanged conversation. Other
+    /// reasoning is not checked (vikunja #2079).
+    #[test]
+    fn signed_reasoning_is_sent_back_until_the_conversation_changes() {
+        let provider = OpenRouterProvider::new("key".into(), "http://127.0.0.1:1".into()).unwrap();
+        for (detail, checked) in [
+            (
+                json!({"type": "reasoning.text", "text": "t", "signature": "s"}),
+                true,
+            ),
+            (
+                json!({"type": "reasoning.encrypted", "data": "d", "format": "anthropic-claude-v1"}),
+                true,
+            ),
+            (
+                json!({"type": "reasoning.encrypted", "data": "d", "format": "openai-responses-v1"}),
+                false,
+            ),
+        ] {
+            let mut ctx = reasoning_ctx();
+            let opts = reasoning_opts(ThinkingLevel::High);
+            let mut reply = parse_response(&json!({"choices": [{"finish_reason": "stop",
+                "message": {"content": "answer", "reasoning_details": [detail]}}]}));
+            let (_, sent) = provider.request_body(&ctx, &opts, false);
+            sent.bind(&mut reply.content);
+            let at = ctx.messages.len();
+            ctx.messages.push(Message {
+                role: Role::Assistant,
+                content: reply.content,
+            });
+            let details = |ctx: &Context| {
+                provider.request_body(ctx, &opts, false).0["messages"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap()["reasoning_details"]
+                    .clone()
+            };
+            assert_eq!(details(&ctx), json!([detail]));
+            ctx.messages[at - 1] = Message::user("shorter");
+            let expected = if checked {
+                Value::Null
+            } else {
+                json!([detail])
+            };
+            assert_eq!(details(&ctx), expected);
+        }
+    }
+
+    #[test]
+    fn request_leaves_out_settings_that_the_model_rejects() {
+        let provider = OpenRouterProvider::new("key".into(), "http://127.0.0.1:1".into()).unwrap();
+        let mut opts = reasoning_opts(ThinkingLevel::Off);
+        opts.temperature = Some(0.0);
+        for (model, kept) in [
+            ("anthropic/claude-sonnet-5.6", false),
+            ("openai/gpt-5.6", true),
+        ] {
+            opts.model = model.to_string();
+            let (body, _) = provider.request_body(&reasoning_ctx(), &opts, false);
+            assert_eq!(body.get("temperature").is_some(), kept, "{model}");
+            assert_eq!(body.get("reasoning").is_some(), kept, "{model}");
+        }
     }
 }
