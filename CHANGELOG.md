@@ -7,6 +7,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Fresh-session handoffs. An agent leaves a handoff for a new agent with the
+  new `handoff` tool (`create`, `list`, `claim`), and
+  `daimonos agent --handoff <id|latest>` starts a session whose first prompt
+  is that handoff, in place of copying a handoff prompt from one session into
+  another. Handoffs are stored with agent mail, per workspace, and each is
+  claimed once. The first prompt comes from the new `prompts/handoff.md`
+  (`[prompts] handoff`); the size limits are `[coordination]
+  handoff_max_title_chars` and `handoff_max_body_chars`. The tool contract is
+  now 1.2.0. See the ADR-009 amendment and `docs/features.md`.
+
 ### Fixed
 
 - The `agent_runs` table of `analytics.db` stored a number for a token count that

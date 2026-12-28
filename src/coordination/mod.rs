@@ -23,9 +23,11 @@
 //!   soft error and the agent's turn continues (see `ops::coord`).
 //! - **Single source of truth:** this DB only; zero cross-DB reads.
 
+pub mod handoff;
 pub mod names;
 pub mod store;
 
+pub use handoff::{ClaimOutcome, HandoffRecord, HandoffSelector};
 pub use store::{
     AgentRecord, CoordinationStore, Importance, InboxEntry, InboxFilter, MessageRecord,
     ReservationConflict, ReservationRecord,

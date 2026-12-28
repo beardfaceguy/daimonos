@@ -18,8 +18,9 @@ use serde_json::{json, Value};
 
 use crate::config::CoordinationConfig;
 use crate::coordination::{
-    names, workspace_db_path, AgentRecord, CoordinationStore, Importance, InboxEntry, InboxFilter,
-    MessageRecord, ReservationConflict, ReservationRecord,
+    names, workspace_db_path, AgentRecord, ClaimOutcome, CoordinationStore, HandoffRecord,
+    HandoffSelector, Importance, InboxEntry, InboxFilter, MessageRecord, ReservationConflict,
+    ReservationRecord,
 };
 use crate::observability::{CoordinationOutcome, CoordinationSpan};
 use crate::protocol::{Op, Response};
@@ -73,14 +74,7 @@ pub fn coord(session: &mut Session, op: &Op) -> Response {
 
     // Open the store fresh per call. A failure here is fail-open: soft error,
     // agent continues (constraint 2).
-    let base = cfg.resolved_db_dir();
-    let db_path = workspace_db_path(&base, &session.workspace);
-    let opened = if session.cfg.state_authority.is_some() {
-        CoordinationStore::open_with_no_follow(&db_path, cfg.effective_busy_timeout_ms())
-    } else {
-        CoordinationStore::open_with(&db_path, cfg.effective_busy_timeout_ms())
-    };
-    let store = match opened {
+    let store = match open_store(&session.cfg, &session.workspace) {
         Ok(s) => s,
         Err(e) => {
             return finish(
@@ -115,9 +109,27 @@ pub fn coord(session: &mut Session, op: &Op) -> Response {
         "release_reservations" => release_reservations(&store, &body, &now),
         "check_conflicts" => check_conflicts(&store, &body, &now),
         "list_reservations" => list_reservations(&store, &body, &now),
+        "handoff" => handoff(&store, &body, session, &now),
         other => Response::err(ERR_BAD_REQUEST, &format!("coord: unknown verb '{other}'")),
     };
     finish(span, &verb, &body, response)
+}
+
+/// Open the workspace's coordination store the way every coordination caller
+/// must: under the configured base dir, refusing symlinked DB files when an
+/// explicit state root is selected (ADR-021). Shared by the `COORD` opcode and
+/// `daimonos agent --handoff`.
+pub(crate) fn open_store(
+    cfg: &crate::config::Config,
+    workspace: &std::path::Path,
+) -> anyhow::Result<CoordinationStore> {
+    let coordination = &cfg.coordination;
+    let db_path = workspace_db_path(&coordination.resolved_db_dir(), workspace);
+    if cfg.state_authority.is_some() {
+        CoordinationStore::open_with_no_follow(&db_path, coordination.effective_busy_timeout_ms())
+    } else {
+        CoordinationStore::open_with(&db_path, coordination.effective_busy_timeout_ms())
+    }
 }
 
 /// Derive a metadata-only [`CoordinationOutcome`] from the request body and the
@@ -716,6 +728,207 @@ fn agent_json(rec: &AgentRecord) -> Value {
     })
 }
 
+// ---- fresh-session handoffs (ADR-009 amendment) ----
+
+/// The `handoff` tool: `create` stores a note that becomes the first prompt of
+/// a fresh session, `list` shows handoffs (metadata only), and `claim` takes one
+/// (with its body) so exactly one agent picks it up.
+fn handoff(store: &CoordinationStore, body: &Value, session: &Session, now: &str) -> Response {
+    match body.get("action").and_then(|v| v.as_str()) {
+        Some("create") => create_handoff(store, body, session, now),
+        Some("list") => list_handoffs(store, body, &session.cfg.coordination),
+        Some("claim") => claim_handoff(store, body, now),
+        Some(other) => Response::err(
+            ERR_BAD_REQUEST,
+            &format!("coord: unknown handoff action '{other}' (create|list|claim)"),
+        ),
+        None => Response::err(
+            ERR_BAD_REQUEST,
+            "coord: handoff requires 'action' (create|list|claim)",
+        ),
+    }
+}
+
+fn create_handoff(
+    store: &CoordinationStore,
+    body: &Value,
+    session: &Session,
+    now: &str,
+) -> Response {
+    let cfg = &session.cfg.coordination;
+    let sender = match body.get("sender").and_then(|v| v.as_str()) {
+        Some(s) if names::is_valid(s) => s.to_string(),
+        Some(_) => return Response::err(ERR_BAD_REQUEST, "coord: 'sender' is not a valid name"),
+        None => return Response::err(ERR_BAD_REQUEST, "coord: handoff 'sender' is required"),
+    };
+    let title = body
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if title.is_empty() {
+        return Response::err(ERR_BAD_REQUEST, "coord: handoff 'title' is required");
+    }
+    if title.chars().count() > cfg.handoff_max_title_chars {
+        return Response::err(
+            ERR_BAD_REQUEST,
+            &format!(
+                "coord: handoff title is longer than {} characters",
+                cfg.handoff_max_title_chars
+            ),
+        );
+    }
+    let text = body
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    if text.trim().is_empty() {
+        return Response::err(
+            ERR_BAD_REQUEST,
+            "coord: handoff 'body' is required (it becomes the new session's first prompt)",
+        );
+    }
+    if text.chars().count() > cfg.handoff_max_body_chars {
+        return Response::err(
+            ERR_BAD_REQUEST,
+            &format!(
+                "coord: handoff body is longer than {} characters",
+                cfg.handoff_max_body_chars
+            ),
+        );
+    }
+    match store.create_handoff(&sender, title, text, now) {
+        Ok(id) => Response::ok(json!({
+            "handoff_id": id,
+            "start_command": handoff_start_command(&session.workspace, id),
+        })),
+        Err(e) => Response::err(
+            ERR_STORE_UNAVAILABLE,
+            &format!("coord: handoff create failed: {e}"),
+        ),
+    }
+}
+
+/// The command a person (or a launcher) runs to start the fresh session. The
+/// workspace is part of it because handoffs are scoped to one workspace's
+/// coordination DB.
+pub fn handoff_start_command(workspace: &std::path::Path, id: i64) -> String {
+    let ws = workspace.display().to_string();
+    let quoted = if ws
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-+,:@".contains(c))
+    {
+        ws
+    } else {
+        format!("'{}'", ws.replace('\'', r"'\''"))
+    };
+    format!("daimonos --workspace {quoted} agent --handoff {id}")
+}
+
+fn list_handoffs(store: &CoordinationStore, body: &Value, cfg: &CoordinationConfig) -> Response {
+    let pending_only = body
+        .get("pending_only")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let limit = body
+        .get("limit")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(cfg.effective_inbox_default_limit())
+        .clamp(1, cfg.effective_inbox_max_limit());
+    match store.list_handoffs(pending_only, limit) {
+        Ok(rows) => {
+            let handoffs: Vec<Value> = rows
+                .iter()
+                .map(|h| {
+                    json!({
+                        "id": h.id,
+                        "sender": h.sender,
+                        "title": h.title,
+                        "created_ts": h.created_ts,
+                        "claimed": h.claimed_ts.is_some(),
+                        "claimed_ts": h.claimed_ts,
+                        "claimed_by": h.claimed_by,
+                    })
+                })
+                .collect();
+            Response::ok(json!({"count": handoffs.len(), "handoffs": handoffs}))
+        }
+        Err(e) => Response::err(
+            ERR_STORE_UNAVAILABLE,
+            &format!("coord: handoff list failed: {e}"),
+        ),
+    }
+}
+
+fn claim_handoff(store: &CoordinationStore, body: &Value, now: &str) -> Response {
+    let latest = body
+        .get("latest")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let selector = match (latest, body.get("id")) {
+        (true, None) => Ok(HandoffSelector::Latest),
+        (true, Some(_)) => Err("give either 'id' or 'latest', not both".to_string()),
+        (false, id) => HandoffSelector::from_json(id),
+    };
+    let selector = match selector {
+        Ok(selector) => selector,
+        Err(e) => return Response::err(ERR_BAD_REQUEST, &format!("coord: {e}")),
+    };
+    let claimant = match body.get("claimant").and_then(|v| v.as_str()).map(str::trim) {
+        Some(c) if !c.is_empty() && c.chars().count() <= 128 => c.to_string(),
+        Some(_) => {
+            return Response::err(
+                ERR_BAD_REQUEST,
+                "coord: handoff 'claimant' must be 1-128 characters",
+            )
+        }
+        None => return Response::err(ERR_BAD_REQUEST, "coord: handoff 'claimant' is required"),
+    };
+    let claimed = match selector {
+        HandoffSelector::Latest => store.claim_latest_handoff(&claimant, now).map(|found| {
+            found
+                .map(ClaimOutcome::Claimed)
+                .unwrap_or(ClaimOutcome::NotFound)
+        }),
+        HandoffSelector::Id(id) => store.claim_handoff(id, &claimant, now),
+    };
+    match claimed {
+        Ok(ClaimOutcome::Claimed(rec)) => Response::ok(json!({"handoff": handoff_json(&rec)})),
+        Ok(ClaimOutcome::AlreadyClaimed(rec)) => Response::err(
+            ERR_BAD_REQUEST,
+            &format!(
+                "coord: handoff {} was already claimed by {} at {}",
+                rec.id,
+                rec.claimed_by.as_deref().unwrap_or("unknown"),
+                rec.claimed_ts.as_deref().unwrap_or("unknown"),
+            ),
+        ),
+        Ok(ClaimOutcome::NotFound) => Response::err(
+            ERR_BAD_REQUEST,
+            &match selector {
+                HandoffSelector::Latest => "coord: no unclaimed handoff".to_string(),
+                HandoffSelector::Id(id) => format!("coord: handoff {id} not found"),
+            },
+        ),
+        Err(e) => Response::err(
+            ERR_STORE_UNAVAILABLE,
+            &format!("coord: handoff claim failed: {e}"),
+        ),
+    }
+}
+
+fn handoff_json(h: &HandoffRecord) -> Value {
+    json!({
+        "id": h.id,
+        "sender": h.sender,
+        "title": h.title,
+        "body": h.body,
+        "created_ts": h.created_ts,
+        "claimed_ts": h.claimed_ts,
+        "claimed_by": h.claimed_by,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1140,5 +1353,183 @@ mod tests {
             .collect();
         assert!(names.contains(&"AgentA".to_string()));
         assert!(names.contains(&"AgentB".to_string()));
+    }
+
+    // ---- fresh-session handoffs (ADR-009 amendment) ----
+
+    fn handoff(session: &mut Session, mut body: Value) -> Response {
+        body["verb"] = json!("handoff");
+        call(session, body)
+    }
+
+    #[test]
+    fn handoff_create_list_claim_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session_in(dir.path());
+        let created = handoff(
+            &mut s,
+            json!({"action": "create", "sender": "BlueLake",
+                   "title": "Finish the parser", "body": "Do X, then Y."}),
+        );
+        assert!(created.ok, "create should succeed: {:?}", created.m);
+        let d = created.d.unwrap();
+        let id = d["handoff_id"].as_i64().unwrap();
+        let start = d["start_command"].as_str().unwrap();
+        assert!(start.contains(&format!("agent --handoff {id}")), "{start}");
+        assert!(start.contains(&dir.path().display().to_string()), "{start}");
+
+        let listed = handoff(&mut s, json!({"action": "list"}));
+        assert!(listed.ok);
+        let d = listed.d.unwrap();
+        assert_eq!(d["handoffs"][0]["id"], id);
+        assert_eq!(d["handoffs"][0]["title"], "Finish the parser");
+        assert_eq!(d["handoffs"][0]["claimed"], false);
+        assert!(
+            d["handoffs"][0].get("body").is_none(),
+            "listings carry metadata only"
+        );
+
+        let claimed = handoff(
+            &mut s,
+            json!({"action": "claim", "id": id, "claimant": "GreenCastle"}),
+        );
+        assert!(claimed.ok, "claim should succeed: {:?}", claimed.m);
+        let d = claimed.d.unwrap();
+        assert_eq!(d["handoff"]["body"], "Do X, then Y.");
+        assert_eq!(d["handoff"]["sender"], "BlueLake");
+        assert_eq!(d["handoff"]["claimed_by"], "GreenCastle");
+
+        let pending = handoff(&mut s, json!({"action": "list", "pending_only": true}));
+        assert_eq!(pending.d.unwrap()["handoffs"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn handoff_claim_twice_is_refused_naming_first_claimant() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session_in(dir.path());
+        let id = handoff(
+            &mut s,
+            json!({"action": "create", "sender": "A", "title": "t", "body": "b"}),
+        )
+        .d
+        .unwrap()["handoff_id"]
+            .as_i64()
+            .unwrap();
+        assert!(
+            handoff(
+                &mut s,
+                json!({"action": "claim", "id": id, "claimant": "One"})
+            )
+            .ok
+        );
+        let again = handoff(
+            &mut s,
+            json!({"action": "claim", "id": id, "claimant": "Two"}),
+        );
+        assert!(!again.ok);
+        assert_eq!(again.e, Some(ERR_BAD_REQUEST));
+        assert!(again.m.unwrap().contains("One"));
+    }
+
+    #[test]
+    fn handoff_claim_latest_and_none_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session_in(dir.path());
+        handoff(
+            &mut s,
+            json!({"action": "create", "sender": "A", "title": "t", "body": "b"}),
+        );
+        let first = handoff(
+            &mut s,
+            json!({"action": "claim", "latest": true, "claimant": "C"}),
+        );
+        assert!(first.ok, "{:?}", first.m);
+        let none = handoff(
+            &mut s,
+            json!({"action": "claim", "latest": true, "claimant": "C"}),
+        );
+        assert!(!none.ok);
+        assert_eq!(none.e, Some(ERR_BAD_REQUEST));
+    }
+
+    #[test]
+    fn handoff_bad_requests_are_soft_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session_in(dir.path());
+        for body in [
+            json!({}),
+            json!({"action": "frobnicate"}),
+            json!({"action": "create", "title": "t", "body": "b"}),
+            json!({"action": "create", "sender": "../x", "title": "t", "body": "b"}),
+            json!({"action": "create", "sender": "A", "body": "b"}),
+            json!({"action": "create", "sender": "A", "title": "  ", "body": "b"}),
+            json!({"action": "create", "sender": "A", "title": "t"}),
+            json!({"action": "claim", "claimant": "C"}),
+            json!({"action": "claim", "id": 1}),
+            json!({"action": "claim", "id": "soon", "claimant": "C"}),
+            json!({"action": "claim", "id": 999, "claimant": "C"}),
+            json!({"action": "claim", "id": 1, "latest": true, "claimant": "C"}),
+        ] {
+            let r = handoff(&mut s, body.clone());
+            assert!(!r.ok, "{body} should be refused");
+            assert_eq!(r.e, Some(ERR_BAD_REQUEST), "{body}: {:?}", r.m);
+        }
+    }
+
+    #[test]
+    fn handoff_size_limits_come_from_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.coordination.handoff_max_title_chars = 5;
+        cfg.coordination.handoff_max_body_chars = 10;
+        let mut s = Session::new(dir.path().to_path_buf(), Arc::new(cfg));
+        let long_title = handoff(
+            &mut s,
+            json!({"action": "create", "sender": "A", "title": "123456", "body": "b"}),
+        );
+        assert_eq!(long_title.e, Some(ERR_BAD_REQUEST));
+        let long_body = handoff(
+            &mut s,
+            json!({"action": "create", "sender": "A", "title": "t", "body": "12345678901"}),
+        );
+        assert_eq!(long_body.e, Some(ERR_BAD_REQUEST));
+        let fits = handoff(
+            &mut s,
+            json!({"action": "create", "sender": "A", "title": "12345", "body": "1234567890"}),
+        );
+        assert!(fits.ok, "{:?}", fits.m);
+    }
+
+    #[test]
+    fn handoff_is_visible_to_a_second_session_on_the_same_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = dir.path().join("coorddb");
+        let mk = || {
+            let mut cfg = Config::default();
+            cfg.coordination.db_dir = Some(db_dir.to_string_lossy().to_string());
+            Session::new(dir.path().to_path_buf(), Arc::new(cfg))
+        };
+        let mut writer = mk();
+        let mut reader = mk();
+        handoff(
+            &mut writer,
+            json!({"action": "create", "sender": "A", "title": "t", "body": "b"}),
+        );
+        let claimed = handoff(
+            &mut reader,
+            json!({"action": "claim", "latest": true, "claimant": "B"}),
+        );
+        assert!(claimed.ok, "{:?}", claimed.m);
+        assert_eq!(claimed.d.unwrap()["handoff"]["body"], "b");
+    }
+
+    #[test]
+    fn handoff_disabled_coordination_is_soft_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.coordination.enabled = false;
+        let mut s = Session::new(dir.path().to_path_buf(), Arc::new(cfg));
+        let r = handoff(&mut s, json!({"action": "list"}));
+        assert_eq!(r.e, Some(ERR_DISABLED));
     }
 }

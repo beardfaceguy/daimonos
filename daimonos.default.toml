@@ -555,6 +555,11 @@ inbox_max_limit = 500
 # Hard cap on messages returned when reconstructing a thread — bounds the read
 # so a long/adversarial reply chain cannot blow up a response (no recursion).
 thread_max_messages = 500
+# Fresh-session handoffs: a note one agent leaves (the `handoff` tool) that
+# becomes the first prompt of a new session (`daimonos agent --handoff <id>`).
+# Longest accepted title and body, in characters.
+handoff_max_title_chars = 200
+handoff_max_body_chars = 65536
 
 [coordination.notifications]
 # Cooperative unread-mail delivery (#1063). Notices never interrupt an active
@@ -586,6 +591,7 @@ poll_interval_ms = 1500
 # loop_steer       = "~/.config/daimonos/prompts/loop_steer.md"
 # cancelled_turn   = "~/.config/daimonos/prompts/cancelled_turn.md"
 # skill_catalog    = "~/.config/daimonos/prompts/skill_catalog.md"
+# handoff          = "~/.config/daimonos/prompts/handoff.md"
 # tool_descriptions = "~/.config/daimonos/prompts/tool_descriptions.toml"
 # Note: `summary` is also overridable via the agent-env DAIMONOS_AGENT_SUMMARY_PROMPT,
 # which takes precedence over the path above.

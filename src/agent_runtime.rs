@@ -330,6 +330,7 @@ pub async fn run_agent(
         output,
         oneshot_session_id,
         resume,
+        handoff,
     } = args;
     // WP09 (FR-04 reqs 14-17, ADR-027): the capability probe requires FR-01
     // structured final output AND a complete controlled model profile (PM
@@ -375,6 +376,21 @@ pub async fn run_agent(
     // text consumes this, to explain why a task argument became mandatory.
     let interactive_fell_back = interactive && !print && !dry_run && !tty;
     let mode = tui::resolve_agent_mode(interactive, print, dry_run, tty);
+    // Fresh-session handoffs (ADR-009 amendment): the handoff body becomes the
+    // task, so print, dry-run, and the interactive TUI all start from it.
+    // Dry-run previews it without claiming.
+    let task = match handoff {
+        Some(raw) => Some(
+            crate::handoff_start::resolve_task(
+                &cfg,
+                workspace,
+                &raw,
+                mode == tui::AgentMode::DryRun,
+            )
+            .await?,
+        ),
+        None => task,
+    };
     let thought_log = if let Some(authority) = &cfg.state_authority {
         if debug_thoughts {
             let path = debug_thoughts_path

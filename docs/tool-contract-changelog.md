@@ -23,6 +23,19 @@ entry here must correspond to a version bump. The deterministic dump
 (`daimonos tool-contract`) and the MCP initialization metadata
 (`_meta["io.daimonos/tool-contract-version"]`) both report this version.
 
+## [1.2.0] - 2026-12-28
+
+Fresh-session handoffs (ADR-009 amendment). Additive, backward-compatible.
+
+- Added the `handoff` tool. `action: "create"` stores a handoff (`sender`,
+  `title`, `body`) in the workspace's coordination store and returns
+  `handoff_id` and `start_command`. `action: "list"` returns `count` and
+  `handoffs` (metadata only, no bodies; filters `pending_only`, `limit`).
+  `action: "claim"` takes one handoff by `id`, or the newest unclaimed one with
+  `latest: true`, for a `claimant`, and returns it with its body; each handoff
+  can be claimed once.
+- No existing tool, argument, or result shape changed.
+
 ## [1.1.0] - 2026-11-17
 
 Owned path annotations (WP16, FR-14). Additive, backward-compatible.

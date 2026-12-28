@@ -194,6 +194,20 @@ terse = """List your own active reservations."""
 [list_reservations.parameters]
 agent = "Your registered agent name."
 limit = "Max reservations to return (most-recent first)."
+[handoff]
+full = """Hand work to a FRESH agent session instead of asking a person to copy-paste a handoff prompt (agent mail, ADR-009). `create` stores your handoff (title + Markdown body) for this workspace and returns its id and the command that starts a new session with the body as its first prompt (`daimonos agent --handoff <id>`). Write the body for an agent with no memory of this session: the goal, what is done, what is left, key files, and how to check the result. `list` shows handoffs (no bodies), newest first. `claim` takes one handoff by `id` (or the newest unclaimed one with `latest: true`) and returns its body; each handoff can be claimed once."""
+terse = """Hand work to a fresh session: create (title+body), list, or claim (id or latest)."""
+
+[handoff.parameters]
+action = "create | list | claim."
+sender = "create: your registered agent name (the fresh session can mail you back)."
+title = "create: one-line summary of the handed-off work."
+body = "create: the full handoff (Markdown); it becomes the new session's first prompt."
+id = "claim: the handoff id returned by create or list."
+latest = "claim: true to take the newest unclaimed handoff instead of giving an id."
+claimant = "claim: who is taking it (your agent name or program)."
+pending_only = "list: only handoffs nobody has claimed yet."
+limit = "list: max handoffs to return (newest first)."
 [list_tool_signatures]
 full = """Python-style function signatures for all tool bindings available in execute_script. Already included in server instructions."""
 

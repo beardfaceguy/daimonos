@@ -11,6 +11,7 @@ PROMPT_FILES = {
     "loop_steer": "loop_steer.md",
     "cancelled_turn": "cancelled_turn.md",
     "skill_catalog": "skill_catalog.md",
+    "handoff": "handoff.md",
     "tool_descriptions": "tool_descriptions.toml",
 }
 

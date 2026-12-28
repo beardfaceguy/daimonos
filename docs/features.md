@@ -16,6 +16,7 @@ opt-in run options several of these features interact with, see
 - [Active-turn crash recovery](#active-turn-crash-recovery)
 - [Restricted local container (FR-10)](#restricted-local-container-fr-10)
 - [Cooperative tool budgets (FR-19, ADR-031)](#cooperative-tool-budgets-fr-19-adr-031)
+- [Fresh-session handoffs](#fresh-session-handoffs)
 
 ## Confined filesystem access
 
@@ -319,3 +320,45 @@ The default-off options `--tool-timeout-ms`, `--tool-input-bytes`, and
 
 Output truncation (`--no-output-spill`, `tool_output`) is a separate mechanism,
 never reported as a budget limit hit.
+
+## Fresh-session handoffs
+
+A handoff passes work from one agent to a new agent session, so nobody has to
+copy a handoff prompt from one session and paste it into another. It is part of
+agent mail ([ADR-009](adr/009-agent-coordination.md), amendment "Fresh-session
+handoffs") and is stored in the same per-workspace coordination database.
+
+1. The agent that is finishing calls the `handoff` tool with
+   `action: "create"`, its agent name as `sender`, a one-line `title`, and a
+   Markdown `body` written for an agent that has none of its memory. The tool
+   returns `handoff_id` and `start_command`.
+2. A person, a script, or a launcher runs the start command, for example
+   `daimonos --workspace ~/src/app agent --handoff 7`, or
+   `daimonos agent --handoff latest` for the newest unclaimed handoff. Add
+   `-i` to open the session in the terminal UI. The new session's first prompt
+   is `prompts/handoff.md` filled with the handoff, which names the author so
+   the new agent can reply with `send_message`.
+3. An agent in another runtime that uses Daimonos over MCP (Claude Code,
+   Cursor) can take a handoff itself with `action: "claim"` (`id`, or
+   `latest: true`) and read the body from the result.
+
+`action: "list"` shows handoffs newest first, without bodies; `pending_only`
+leaves out the claimed ones.
+
+Claim rules:
+
+- Each handoff is claimed once. `latest` and the `claim` action only take
+  unclaimed handoffs, in one SQLite statement, so two agents started at the
+  same moment never get the same one.
+- `--handoff <id>` with an id that was claimed before still starts, and prints
+  who claimed it first. That lets a person retry a run that failed to start.
+- `--handoff ... --dry-run` prints the first prompt and claims nothing.
+
+Limits are `[coordination] handoff_max_title_chars` (200) and
+`handoff_max_body_chars` (65536). The first-prompt template can be replaced
+with `[prompts] handoff`; its placeholders are `{id}`, `{sender}`, `{created}`,
+`{title}`, and `{body}`, filled in one pass.
+
+A handoff reaches agents on the same workspace only, because the workspace is
+the trust boundary of agent mail. Nothing is started by the tool itself: a
+handoff waits until someone runs the start command or an agent claims it.

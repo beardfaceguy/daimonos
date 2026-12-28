@@ -259,6 +259,7 @@ daimonos/
     │                              #   provider construction from the agent env
     ├── agent_cmd.rs               # One-shot `agent` frontend, JSON result document (ADR-036)
     ├── oneshot_session.rs         # Named, resumable one-shot sessions: prefix record, refusals (ADR-036)
+    ├── handoff_start.rs           # `agent --handoff <id|latest>`: claim a handoff, render the first prompt
     ├── chat_cmd.rs                # Interactive `chat` REPL (reedline)
     ├── acp_cmd.rs                 # Native ACP engine over stdio (Zed & other ACP clients)
     ├── agent_env.rs               # Agent env file: provider, model, keys, approvals, compaction
@@ -307,6 +308,7 @@ daimonos/
     ├── coordination/              # Agent-to-agent "agent mail" (ADR-009): per-workspace WAL SQLite
     │   ├── mod.rs                 # Workspace-keyed DB path (~/.daimonos/coordination/<hash>.db)
     │   ├── store.rs               # CoordinationStore: identity, messages/inbox/threads, reservations
+    │   ├── handoff.rs             # Fresh-session handoffs: create/list/claim (ADR-009 amendment)
     │   └── names.rs               # Memorable AdjectiveNoun agent-name minting
     ├── kgl/                       # Knowledge Graph Language v0 (code + OS graph layer)
     │   ├── mod.rs, model.rs       # Module root; core data model

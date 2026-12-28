@@ -1470,6 +1470,7 @@ inside them. See `prompts/README.md` for the committed defaults and guidance.
 # loop_steer       = "~/.config/daimonos/prompts/loop_steer.md"
 # cancelled_turn   = "~/.config/daimonos/prompts/cancelled_turn.md"
 # skill_catalog    = "~/.config/daimonos/prompts/skill_catalog.md"
+# handoff          = "~/.config/daimonos/prompts/handoff.md"
 # tool_descriptions = "~/.config/daimonos/prompts/tool_descriptions.toml"
 ```
 
@@ -1482,6 +1483,7 @@ inside them. See `prompts/README.md` for the committed defaults and guidance.
 | `loop_steer` | `daimonos agent` / `chat` / ACP | Corrective steer rotated by the deterministic loop detector. |
 | `cancelled_turn` | `daimonos chat` / ACP | Safety note retained for cancelled turns and unresolved tool calls. |
 | `skill_catalog` | `daimonos agent` / `chat` / ACP | Introduction prepended to the bounded metadata-only Agent Skills catalog. |
+| `handoff` | `daimonos agent --handoff` | First prompt of a session started from a handoff; placeholders `{id}`, `{sender}`, `{created}`, `{title}`, `{body}`. See [Fresh-session handoffs](features.md#fresh-session-handoffs). |
 | `tool_descriptions` | MCP / `agent` / `chat` / ACP | Partial TOML overlay for full/terse tool descriptions and nested `[tool.parameters]` JSON Schema property descriptions. |
 
 **Getting the baseline defaults**: the defaults are embedded in the binary, so

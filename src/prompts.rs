@@ -37,11 +37,14 @@ pub const LOOP_STEER_DEFAULT: &str = include_str!("../prompts/loop_steer.md");
 pub const CANCELLED_TURN_DEFAULT: &str = include_str!("../prompts/cancelled_turn.md");
 /// Agent Skills catalog introduction; discovered metadata is appended after it.
 pub const SKILL_CATALOG_DEFAULT: &str = include_str!("../prompts/skill_catalog.md");
+/// First prompt of a fresh session started from a handoff (ADR-009 amendment).
+/// Placeholders: `{id}`, `{sender}`, `{created}`, `{title}`, `{body}`.
+pub const HANDOFF_DEFAULT: &str = include_str!("../prompts/handoff.md");
 
 /// Canonical prompt keys, in a stable display order. This is the single list
 /// used by `default_by_name`, the `--print-prompt` flag, and the `--dump-prompts`
 /// scaffold, so adding a prompt means editing here and `default_by_name` only.
-pub const PROMPT_NAMES: [&str; 8] = [
+pub const PROMPT_NAMES: [&str; 9] = [
     "agent_system",
     "mcp_instructions",
     "kgl_hint",
@@ -49,6 +52,7 @@ pub const PROMPT_NAMES: [&str; 8] = [
     "loop_steer",
     "cancelled_turn",
     "skill_catalog",
+    "handoff",
     "tool_descriptions",
 ];
 
@@ -64,6 +68,7 @@ pub fn default_by_name(name: &str) -> Option<&'static str> {
         "loop_steer" => Some(LOOP_STEER_DEFAULT),
         "cancelled_turn" => Some(CANCELLED_TURN_DEFAULT),
         "skill_catalog" => Some(SKILL_CATALOG_DEFAULT),
+        "handoff" => Some(HANDOFF_DEFAULT),
         "tool_descriptions" => Some(crate::tool_descriptions::DEFAULT_TEXT),
         _ => None,
     }
@@ -489,6 +494,48 @@ pub async fn skill_catalog(cfg: &Config) -> String {
     .await
 }
 
+/// Template for the first prompt of a session started from a handoff.
+pub async fn handoff(cfg: &Config) -> String {
+    resolve(
+        "handoff",
+        cfg.prompts.handoff.as_deref(),
+        HANDOFF_DEFAULT,
+        cfg,
+    )
+    .await
+}
+
+/// Fill the handoff template in ONE pass, so text inside a placeholder value
+/// (a title or body that itself contains `{sender}`, say) is never expanded.
+/// An unknown `{word}` is left as written.
+pub fn render_handoff(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let replaced = after.find('}').and_then(|close| {
+            let key = &after[..close];
+            values
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (close, *value))
+        });
+        match replaced {
+            Some((close, value)) => {
+                out.push_str(value);
+                rest = &after[close + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// KGL orientation hint text.
 pub async fn kgl_hint(cfg: &Config) -> String {
     resolve(
@@ -724,9 +771,54 @@ mod tests {
             LOOP_STEER_DEFAULT,
             CANCELLED_TURN_DEFAULT,
             SKILL_CATALOG_DEFAULT,
+            HANDOFF_DEFAULT,
         ] {
             assert!(!s.trim().is_empty());
         }
+    }
+
+    #[test]
+    fn handoff_default_uses_every_placeholder() {
+        for key in ["{id}", "{sender}", "{created}", "{title}", "{body}"] {
+            assert!(HANDOFF_DEFAULT.contains(key), "handoff.md is missing {key}");
+        }
+        let p = HANDOFF_DEFAULT.to_lowercase();
+        assert!(
+            p.contains("send_message"),
+            "must say how to reach the author"
+        );
+        assert!(
+            p.contains("current state"),
+            "must ask to re-check the workspace"
+        );
+    }
+
+    #[test]
+    fn render_handoff_is_single_pass() {
+        let out = render_handoff(
+            "#{id} from {sender}: {title}\n{body} {unknown} {",
+            &[
+                ("id", "7"),
+                ("sender", "BlueLake"),
+                ("title", "fix {body}"),
+                ("body", "see {sender}"),
+            ],
+        );
+        assert_eq!(
+            out,
+            "#7 from BlueLake: fix {body}\nsee {sender} {unknown} {"
+        );
+    }
+
+    #[tokio::test]
+    async fn handoff_override_file_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("handoff.md");
+        std::fs::write(&path, "CUSTOM {title}").unwrap();
+        let mut cfg = Config::default();
+        assert_eq!(handoff(&cfg).await, HANDOFF_DEFAULT);
+        cfg.prompts.handoff = Some(path.to_string_lossy().to_string());
+        assert_eq!(handoff(&cfg).await, "CUSTOM {title}");
     }
 
     // --- override resolution ---

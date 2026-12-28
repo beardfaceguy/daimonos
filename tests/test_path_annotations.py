@@ -241,14 +241,16 @@ def _mcp_contract_version(daimonos_binary, workspace) -> str:
 def test_path_annotations_bump_contract_version(daimonos_binary, tmp_path):
     """Slice 04: adding owned path annotations is an additive (minor) tool
     contract change (ADR-029 / tool-contract-changelog versioning rules), so the
-    contract version is 1.1.0 in both the dump and MCP initialization, and the
-    changelog records the 1.1.0 entry."""
+    contract version is at least 1.1.0 in both the dump and MCP initialization
+    (later additive changes move it further), and the changelog records the
+    1.1.0 entry."""
     doc = _dump(daimonos_binary, tmp_path)
-    assert doc["contract_version"] == "1.1.0", (
-        f"path annotations are a minor contract change; expected 1.1.0, got "
+    version = tuple(int(part) for part in doc["contract_version"].split("."))
+    assert version >= (1, 1, 0), (
+        f"path annotations are a minor contract change; expected >= 1.1.0, got "
         f"{doc['contract_version']}"
     )
-    assert _mcp_contract_version(daimonos_binary, tmp_path) == "1.1.0"
+    assert _mcp_contract_version(daimonos_binary, tmp_path) == doc["contract_version"]
 
     # Every version bump must have a changelog entry (ADR-029).
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
