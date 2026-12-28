@@ -6073,6 +6073,8 @@ mod tests {
                 authoritative_observation: false,
             })
             .unwrap();
+        // One time for both, so that the order depends only on the id.
+        let updated_at = std::time::SystemTime::now();
         let summaries = ["a", "b"]
             .into_iter()
             .map(|id| SessionSummary {
@@ -6080,7 +6082,7 @@ mod tests {
                 model: "model".to_string(),
                 message_count: 1,
                 cwd: None,
-                updated_at: Some(std::time::SystemTime::now()),
+                updated_at: Some(updated_at),
                 first_user_line: Some(id.to_string()),
             })
             .collect::<Vec<_>>();
