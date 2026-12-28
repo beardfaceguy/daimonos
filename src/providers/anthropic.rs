@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::signed_thinking::{accepts_temperature, always_thinks, SentPrefix};
 use super::{
     resolve_max_output, CompleteOpts, ContentBlock, Context, LlmProvider, LlmResponse, Message,
     Role, StopReason, StreamEvent, ThinkingLevel, Usage,
@@ -13,6 +14,7 @@ const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const PROVIDER_STATE: &str = "anthropic";
 const THINKING_SIGNATURE_STATE: &str = "thinking_signature";
+const REDACTED_THINKING_STATE: &str = "redacted_thinking";
 
 // --- Anthropic wire types (request) ---
 
@@ -90,10 +92,10 @@ enum AnthropicBlock {
     },
     Thinking {
         thinking: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        signature: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        cache_control: Option<CacheControl>,
+        signature: String,
+    },
+    RedactedThinking {
+        data: String,
     },
     ToolUse {
         id: String,
@@ -134,6 +136,8 @@ struct AnthropicResponseBlock {
     #[serde(default)]
     signature: Option<String>,
     #[serde(default)]
+    data: Option<String>,
+    #[serde(default)]
     id: Option<String>,
     #[serde(default)]
     name: Option<String>,
@@ -151,16 +155,11 @@ impl AnthropicResponseBlock {
                 };
                 let mut content = vec![ContentBlock::Thinking(thinking)];
                 if let Some(signature) = self.signature.filter(|value| !value.is_empty()) {
-                    content.push(ContentBlock::ProviderState {
-                        provider: PROVIDER_STATE.to_string(),
-                        data: json!({
-                            "type": THINKING_SIGNATURE_STATE,
-                            "signature": signature,
-                        }),
-                    });
+                    content.push(signature_state(signature));
                 }
                 content
             }
+            "redacted_thinking" => self.data.map(redacted_state).into_iter().collect(),
             "tool_use" => {
                 if let (Some(id), Some(name), Some(input)) = (self.id, self.name, self.input) {
                     vec![ContentBlock::ToolCall { id, name, input }]
@@ -228,8 +227,28 @@ impl AnthropicUsage {
 
 // --- Pure conversion helpers ---
 
+fn signature_state(signature: String) -> ContentBlock {
+    ContentBlock::ProviderState {
+        provider: PROVIDER_STATE.to_string(),
+        data: json!({"type": THINKING_SIGNATURE_STATE, "signature": signature}),
+    }
+}
+
+fn redacted_state(data: String) -> ContentBlock {
+    ContentBlock::ProviderState {
+        provider: PROVIDER_STATE.to_string(),
+        data: json!({"type": REDACTED_THINKING_STATE, "data": data}),
+    }
+}
+
 fn map_usage(raw: AnthropicUsage) -> Usage {
     let cache_write = raw.cache_write();
+    // CheaperInference leaves the read count out of a reply that only wrote the
+    // cache; its request history shows 0 for it. With no write reported either,
+    // the count stays unknown (vikunja #2079).
+    let cache_read = raw
+        .cache_read_input_tokens
+        .or_else(|| cache_write.filter(|written| *written > 0).map(|_| 0));
     Usage {
         expected: true,
         prompt_reported: raw.input_tokens.is_some(),
@@ -238,8 +257,8 @@ fn map_usage(raw: AnthropicUsage) -> Usage {
         output: raw.output_tokens.unwrap_or_default(),
         reasoning_output: raw.output_tokens_details["thinking_tokens"].as_u64(),
         thinking_bytes: 0,
-        cache_read_reported: raw.cache_read_input_tokens.is_some(),
-        cache_read: raw.cache_read_input_tokens.unwrap_or_default(),
+        cache_read_reported: cache_read.is_some(),
+        cache_read: cache_read.unwrap_or_default(),
         cache_write_reported: cache_write.is_some(),
         cache_write: cache_write.unwrap_or_default(),
     }
@@ -365,8 +384,10 @@ fn content_block_to_anthropic(
         },
         ContentBlock::Thinking(t) => AnthropicBlock::Thinking {
             thinking: t.clone(),
-            signature: thinking_signature(next_block).map(str::to_owned),
-            cache_control: cache,
+            // The API rejects thinking without a signature. It has none when
+            // another provider wrote it, or when the signature is not valid
+            // here any more (vikunja #2079).
+            signature: thinking_signature(next_block)?.to_owned(),
         },
         ContentBlock::ToolCall { id, name, input } => AnthropicBlock::ToolUse {
             id: id.clone(),
@@ -374,7 +395,14 @@ fn content_block_to_anthropic(
             input: input.clone(),
             cache_control: cache,
         },
-        ContentBlock::ProviderState { .. } => return None,
+        ContentBlock::ProviderState { provider, data } => {
+            if provider != PROVIDER_STATE || data["type"] != REDACTED_THINKING_STATE {
+                return None;
+            }
+            AnthropicBlock::RedactedThinking {
+                data: data["data"].as_str()?.to_owned(),
+            }
+        }
         ContentBlock::ToolResult {
             tool_use_id,
             content,
@@ -400,11 +428,16 @@ fn thinking_signature(block: Option<&ContentBlock>) -> Option<&str> {
         .filter(|signature| !signature.is_empty())
 }
 
+/// The API rejects a cache marker on thinking.
+fn takes_cache_control(block: &ContentBlock) -> bool {
+    !matches!(
+        block,
+        ContentBlock::Thinking(_) | ContentBlock::ProviderState { .. }
+    )
+}
+
 fn message_to_anthropic(msg: &Message, is_prefix_boundary: bool) -> Option<AnthropicMessage> {
-    let last = msg
-        .content
-        .iter()
-        .rposition(|block| !matches!(block, ContentBlock::ProviderState { .. }));
+    let last = msg.content.iter().rposition(takes_cache_control);
     let blocks: Vec<AnthropicBlock> = msg
         .content
         .iter()
@@ -431,7 +464,7 @@ fn build_request_with_cache(
     ctx: &Context,
     opts: &CompleteOpts,
     prompt_cache: bool,
-) -> AnthropicRequest {
+) -> (AnthropicRequest, SentPrefix) {
     let last_tool = ctx.tools.len().checked_sub(1);
     let tools = ctx
         .tools
@@ -446,14 +479,11 @@ fn build_request_with_cache(
         .collect();
 
     let stable_end = ctx.stable_prefix_len.min(ctx.messages.len());
-    let boundary_index = ctx.messages[..stable_end].iter().rposition(|message| {
-        message
-            .content
-            .iter()
-            .any(|block| !matches!(block, ContentBlock::ProviderState { .. }))
-    });
-    let messages = ctx
-        .messages
+    let boundary_index = ctx.messages[..stable_end]
+        .iter()
+        .rposition(|message| message.content.iter().any(takes_cache_control));
+    let (messages, sent) = SentPrefix::of_request(PROVIDER_STATE, ctx);
+    let messages = messages
         .iter()
         .enumerate()
         .filter_map(|(i, msg)| message_to_anthropic(msg, boundary_index == Some(i)))
@@ -462,8 +492,8 @@ fn build_request_with_cache(
     let thinking_kind = if opts.thinking == ThinkingLevel::Off {
         // Opus 5 enables adaptive thinking when the field is omitted, so an
         // explicit disabled value is required to honor the caller's intent.
-        opts.model
-            .starts_with("claude-opus-5")
+        // Later Opus models reject that value and always think.
+        (opts.model.starts_with("claude-opus-5") && !always_thinks(&opts.model))
             .then_some("disabled")
     } else {
         supports_adaptive_thinking(&opts.model).then_some("adaptive")
@@ -476,13 +506,11 @@ fn build_request_with_cache(
     // drop it in that combination (core expresses intent, the provider
     // translates; ADR-001). The only setter today is the compaction
     // summarizer, which runs with thinking Off.
-    let temperature = if thinking.is_some() {
-        None
-    } else {
-        opts.temperature
-    };
+    let temperature = opts
+        .temperature
+        .filter(|_| thinking.is_none() && accepts_temperature(&opts.model));
 
-    AnthropicRequest {
+    let request = AnthropicRequest {
         model: opts.model.clone(),
         max_tokens: resolve_max_output(opts.max_tokens, default_max_output(&opts.model), None),
         system: ctx.system.clone(),
@@ -491,12 +519,13 @@ fn build_request_with_cache(
         thinking,
         temperature,
         stream: false,
-    }
+    };
+    (request, sent)
 }
 
 #[cfg(test)]
 fn build_request(ctx: &Context, opts: &CompleteOpts) -> AnthropicRequest {
-    build_request_with_cache(ctx, opts, false)
+    build_request_with_cache(ctx, opts, false).0
 }
 
 // --- WP07 controlled Messages wire (ADR-025, FR-04 requirements 1-13) ---
@@ -608,6 +637,7 @@ enum PartialBlock {
         text: String,
         signature: String,
     },
+    RedactedThinking(String),
     ToolUse {
         id: String,
         name: String,
@@ -657,6 +687,10 @@ impl StreamState {
                         text: String::new(),
                         signature: String::new(),
                     },
+                    // It arrives whole, without deltas.
+                    Some("redacted_thinking") => PartialBlock::RedactedThinking(
+                        cb["data"].as_str().unwrap_or_default().to_string(),
+                    ),
                     Some("tool_use") => PartialBlock::ToolUse {
                         id: cb["id"].as_str().unwrap_or_default().to_string(),
                         name: cb["name"].as_str().unwrap_or_default().to_string(),
@@ -717,15 +751,10 @@ impl StreamState {
                 PartialBlock::Thinking { text, signature } => {
                     content.push(ContentBlock::Thinking(text));
                     if !signature.is_empty() {
-                        content.push(ContentBlock::ProviderState {
-                            provider: PROVIDER_STATE.to_string(),
-                            data: json!({
-                                "type": THINKING_SIGNATURE_STATE,
-                                "signature": signature,
-                            }),
-                        });
+                        content.push(signature_state(signature));
                     }
                 }
+                PartialBlock::RedactedThinking(data) => content.push(redacted_state(data)),
                 PartialBlock::ToolUse {
                     id,
                     name,
@@ -815,7 +844,7 @@ impl LlmProvider for AnthropicProvider {
     }
 
     async fn complete(&self, ctx: &Context, opts: &CompleteOpts) -> LlmResponse {
-        let request = build_request_with_cache(ctx, opts, self.prompt_cache);
+        let (request, prefix) = build_request_with_cache(ctx, opts, self.prompt_cache);
 
         let result = self
             .client
@@ -859,11 +888,12 @@ impl LlmProvider for AnthropicProvider {
             Ok(r) => r,
         };
 
-        let content = raw
+        let mut content: Vec<_> = raw
             .content
             .into_iter()
             .flat_map(AnthropicResponseBlock::into_contents)
             .collect();
+        prefix.bind(&mut content);
         let stop_reason = map_stop_reason(raw.stop_reason.as_deref());
         let usage = map_usage(raw.usage);
 
@@ -887,7 +917,7 @@ impl LlmProvider for AnthropicProvider {
         use eventsource_stream::Eventsource;
         use futures_util::StreamExt;
 
-        let mut request = build_request_with_cache(ctx, opts, self.prompt_cache);
+        let (mut request, prefix) = build_request_with_cache(ctx, opts, self.prompt_cache);
         request.stream = true;
 
         let result = self
@@ -981,7 +1011,9 @@ impl LlmProvider for AnthropicProvider {
             }
         }
 
-        state.finish()
+        let mut response = state.finish();
+        prefix.bind(&mut response.content);
+        response
     }
 
     async fn context_window(&self, model: &str) -> Option<u64> {
@@ -1612,6 +1644,12 @@ mod tests {
         ] {
             assert_eq!(write(absent.clone()), None, "{absent}");
         }
+        let read =
+            |usage: Value| map_usage(serde_json::from_value(usage).unwrap()).reported_cache_read();
+        assert_eq!(read(json!({"cache_creation": parts})), Some(0));
+        for unknown in [json!({}), json!({"cache_creation_input_tokens": 0})] {
+            assert_eq!(read(unknown.clone()), None, "{unknown}");
+        }
         let detail = json!({"output_tokens": 9, "output_tokens_details": {"thinking_tokens": 5}});
         let usage = map_usage(serde_json::from_value(detail).unwrap());
         assert_eq!((usage.output, usage.reasoning_output), (9, Some(5)));
@@ -1684,31 +1722,41 @@ mod tests {
 
     #[test]
     fn cancelled_multi_call_history_preserves_signature_and_pairs_every_call() {
-        let messages = crate::agent::materialize_cancelled_suffix(
+        let mut reply = vec![
+            ContentBlock::Thinking("reasoning".into()),
+            ContentBlock::ProviderState {
+                provider: PROVIDER_STATE.into(),
+                data: json!({
+                    "type": THINKING_SIGNATURE_STATE,
+                    "signature": "signed"
+                }),
+            },
+            ContentBlock::ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                input: json!({"path":"a"}),
+            },
+            ContentBlock::ToolCall {
+                id: "c2".into(),
+                name: "exec".into(),
+                input: json!({"command":"work"}),
+            },
+        ];
+        let mut ctx = Context {
+            messages: vec![Message::user("run both")],
+            system: None,
+            tools: vec![],
+            stable_prefix_len: 0,
+        };
+        build_request_with_cache(&ctx, &CompleteOpts::default(), false)
+            .1
+            .bind(&mut reply);
+        ctx.messages = crate::agent::materialize_cancelled_suffix(
             vec![
                 Message::user("run both"),
                 Message {
                     role: Role::Assistant,
-                    content: vec![
-                        ContentBlock::Thinking("reasoning".into()),
-                        ContentBlock::ProviderState {
-                            provider: PROVIDER_STATE.into(),
-                            data: json!({
-                                "type": THINKING_SIGNATURE_STATE,
-                                "signature": "signed"
-                            }),
-                        },
-                        ContentBlock::ToolCall {
-                            id: "c1".into(),
-                            name: "read_file".into(),
-                            input: json!({"path":"a"}),
-                        },
-                        ContentBlock::ToolCall {
-                            id: "c2".into(),
-                            name: "exec".into(),
-                            input: json!({"command":"work"}),
-                        },
-                    ],
+                    content: reply,
                 },
                 Message {
                     role: Role::User,
@@ -1721,12 +1769,6 @@ mod tests {
             ],
             "cancelled; side effects uncertain",
         );
-        let ctx = Context {
-            messages,
-            system: None,
-            tools: vec![],
-            stable_prefix_len: 0,
-        };
         let wire = serde_json::to_value(build_request(&ctx, &CompleteOpts::default())).unwrap();
         let blocks = wire["messages"]
             .as_array()
@@ -1776,6 +1818,7 @@ mod tests {
             stable_prefix_len: 0,
         };
         let opts = CompleteOpts {
+            model: "claude-opus-4-6".to_string(),
             thinking: ThinkingLevel::Off,
             temperature: Some(0.0),
             ..CompleteOpts::default()
@@ -1947,6 +1990,29 @@ mod tests {
         assert_eq!(json["thinking"]["type"], "disabled");
     }
 
+    /// These models reject both fields, which the summary request of compaction
+    /// asks for (vikunja #2079).
+    #[test]
+    fn build_request_leaves_out_settings_that_the_model_rejects() {
+        let ctx = Context {
+            messages: vec![Message::user("hello")],
+            system: None,
+            tools: vec![],
+            stable_prefix_len: 0,
+        };
+        for model in ["claude-opus-5-6", "claude-opus-5.5", "claude-sonnet-5-6"] {
+            let opts = CompleteOpts {
+                model: model.to_string(),
+                thinking: ThinkingLevel::Off,
+                temperature: Some(0.0),
+                ..CompleteOpts::default()
+            };
+            let json = serde_json::to_value(build_request(&ctx, &opts)).unwrap();
+            assert!(json.get("thinking").is_none(), "{model}");
+            assert!(json.get("temperature").is_none(), "{model}");
+        }
+    }
+
     #[test]
     fn build_request_no_thinking_for_haiku() {
         let ctx = Context {
@@ -2057,12 +2123,9 @@ mod tests {
             }],
             stable_prefix_len: 3,
         };
-        let json = serde_json::to_value(build_request_with_cache(
-            &ctx,
-            &CompleteOpts::default(),
-            true,
-        ))
-        .unwrap();
+        let json =
+            serde_json::to_value(&build_request_with_cache(&ctx, &CompleteOpts::default(), true).0)
+                .unwrap();
 
         let marked: Vec<bool> = json["messages"]
             .as_array()
@@ -2093,12 +2156,9 @@ mod tests {
             tools: vec![],
             stable_prefix_len: 2,
         };
-        let json = serde_json::to_value(build_request_with_cache(
-            &ctx,
-            &CompleteOpts::default(),
-            true,
-        ))
-        .unwrap();
+        let json =
+            serde_json::to_value(&build_request_with_cache(&ctx, &CompleteOpts::default(), true).0)
+                .unwrap();
 
         let messages = json["messages"].as_array().unwrap();
         let seen: Vec<(&str, &str)> = messages
@@ -2205,12 +2265,9 @@ mod tests {
         assert!(default_json["tools"][0].get("cache_control").is_none());
         assert!(default_json["tools"][1].get("cache_control").is_none());
 
-        let cached_json = serde_json::to_value(build_request_with_cache(
-            &ctx,
-            &CompleteOpts::default(),
-            true,
-        ))
-        .unwrap();
+        let cached_json =
+            serde_json::to_value(&build_request_with_cache(&ctx, &CompleteOpts::default(), true).0)
+                .unwrap();
         assert!(cached_json["tools"][0].get("cache_control").is_none());
         assert_eq!(
             cached_json["tools"][1]["cache_control"]["type"],
@@ -2278,28 +2335,46 @@ mod tests {
     }
 
     #[test]
-    fn response_thinking_signature_is_preserved_for_replay() {
-        let block: AnthropicResponseBlock = serde_json::from_value(json!({
-            "type": "thinking",
-            "thinking": "reasoning...",
-            "signature": "signed-thinking"
-        }))
+    fn response_thinking_is_sent_back_until_the_conversation_changes() {
+        let blocks: Vec<AnthropicResponseBlock> = serde_json::from_value(json!([
+            {"type": "thinking", "thinking": "reasoning...", "signature": "signed-thinking"},
+            {"type": "redacted_thinking", "data": "opaque"},
+            {"type": "text", "text": "answer"},
+        ]))
         .unwrap();
-        let content = block.into_contents();
-        let ctx = Context {
-            messages: vec![Message {
-                role: Role::Assistant,
-                content,
-            }],
+        let mut content: Vec<_> = blocks
+            .into_iter()
+            .flat_map(AnthropicResponseBlock::into_contents)
+            .collect();
+        let mut ctx = Context {
+            messages: vec![Message::user("question")],
             system: None,
             tools: vec![],
             stable_prefix_len: 0,
         };
-        let request = serde_json::to_value(build_request(&ctx, &CompleteOpts::default())).unwrap();
-
+        let opts = CompleteOpts::default();
+        build_request_with_cache(&ctx, &opts, false)
+            .1
+            .bind(&mut content);
+        ctx.messages.push(Message {
+            role: Role::Assistant,
+            content,
+        });
+        let sent = |ctx: &Context| {
+            serde_json::to_value(build_request(ctx, &opts)).unwrap()["messages"][1].clone()
+        };
         assert_eq!(
-            request["messages"][0]["content"][0]["signature"],
-            "signed-thinking"
+            sent(&ctx)["content"],
+            json!([
+                {"type": "thinking", "thinking": "reasoning...", "signature": "signed-thinking"},
+                {"type": "redacted_thinking", "data": "opaque"},
+                {"type": "text", "text": "answer"},
+            ])
+        );
+        ctx.messages[0] = Message::user("shorter");
+        assert_eq!(
+            sent(&ctx)["content"],
+            json!([{"type": "text", "text": "answer"}])
         );
     }
 
@@ -2320,7 +2395,7 @@ mod tests {
     #[test]
     fn response_block_unknown_type_returns_none() {
         let block: AnthropicResponseBlock = serde_json::from_value(json!({
-            "type": "redacted_thinking",
+            "type": "future_block",
             "data": "opaque"
         }))
         .unwrap();
@@ -2402,8 +2477,8 @@ mod tests {
             "output_tokens_details": {"thinking_tokens": 0}, "speed": "standard"});
         assert_eq!(
             reported(&streamed_usage(start.clone(), Some(write))),
-            [Some(26), None, Some(7152), Some(3), Some(0)],
-            "the reply left the read count out, so it stays unknown"
+            [Some(26), Some(0), Some(7152), Some(3), Some(0)],
+            "a reply that wrote the cache and lists no read had none"
         );
         let read = json!({"input_tokens": 26, "output_tokens": 19,
             "cache_read_input_tokens": 7152,
@@ -2503,7 +2578,16 @@ mod tests {
             &json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {}}),
         );
 
-        let response = state.finish();
+        let mut response = state.finish();
+        let first = Context {
+            messages: vec![],
+            system: None,
+            tools: vec![],
+            stable_prefix_len: 0,
+        };
+        build_request_with_cache(&first, &CompleteOpts::default(), false)
+            .1
+            .bind(&mut response.content);
         let ctx = Context {
             messages: vec![
                 Message {

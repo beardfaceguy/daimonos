@@ -24,6 +24,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `claude-sonnet-5` models on the `anthropic` provider got the general output
   limit of 8,192 tokens, although they think by default. They now get the limit
   of the other thinking models, 32,000 (vikunja #2078).
+- A run with a newer Claude model could end with the error "is bound to a
+  different conversation". These models accept their signed thinking only when
+  everything before it is unchanged, but Daimonos shortens old tool calls and
+  results, compacts, and adds notices to the system prompt for one request. The
+  `anthropic` and `openrouter` providers now leave out the signed thinking that
+  such a change makes invalid. Signed thinking in a session saved by an earlier
+  version is left out once on the `anthropic` provider (vikunja #2079).
+- The summary request of compaction asked for a temperature and for no thinking,
+  which newer Claude models reject. The old turns were then dropped without a
+  summary. These settings are now left out for the models that reject them, on
+  both providers (vikunja #2079).
+- The `anthropic` provider lost `redacted_thinking` blocks. They are now sent
+  back like other thinking (vikunja #2079).
+- The `anthropic` provider counts a missing cache read as 0 when the same reply
+  reports a cache write. Without this, a run that first writes the cache through
+  CheaperInference had no total of cache reads (vikunja #2079).
 - The `agent_runs` table of `analytics.db` stored a number for a token count that
   the result document of the same run reported as `null`: `0`, or the sum of the
   replies that did report it. Such a count is now NULL. An existing database is
