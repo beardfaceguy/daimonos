@@ -7,8 +7,23 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- The `anthropic` provider reports the thinking tokens that the API lists, as
+  `reasoning_output_tokens` (vikunja #2078).
+
 ### Fixed
 
+- The `anthropic` provider read the input and cache counts of a streamed reply
+  only from its first event. Some gateways send zeros there and the real counts
+  in the last event. A run then reported 0 input tokens and unknown cache
+  counts. The counts of the last event are now used, and zeros in the first
+  event are no longer reported when the stream breaks off. A reply that lists
+  its cache writes only by lifetime (`cache_creation`) now has a cache write
+  count, also when it is 0 (vikunja #2078).
+- `claude-sonnet-5` models on the `anthropic` provider got the general output
+  limit of 8,192 tokens, although they think by default. They now get the limit
+  of the other thinking models, 32,000 (vikunja #2078).
 - The `agent_runs` table of `analytics.db` stored a number for a token count that
   the result document of the same run reported as `null`: `0`, or the sum of the
   replies that did report it. Such a count is now NULL. An existing database is
