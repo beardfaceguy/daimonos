@@ -339,6 +339,8 @@ pub struct PromptsConfig {
     pub cancelled_turn: Option<String>,
     /// Agent Skills catalog introduction appended before discovered metadata.
     pub skill_catalog: Option<String>,
+    /// First prompt of a session started from a handoff (ADR-009 amendment).
+    pub handoff: Option<String>,
     /// Top-level full/terse tool-description catalog.
     pub tool_descriptions: Option<String>,
     /// Additional user instructions loaded at startup for agent/chat/ACP and
@@ -1688,6 +1690,12 @@ pub struct CoordinationConfig {
     /// read so a long/adversarial reply chain cannot blow up a response
     /// (ADR-009 D3/D7; no recursion).
     pub thread_max_messages: i64,
+    /// Longest accepted handoff title, in characters (fresh-session handoffs,
+    /// ADR-009 amendment).
+    pub handoff_max_title_chars: usize,
+    /// Longest accepted handoff body, in characters. The body becomes the first
+    /// prompt of a fresh agent session, so it is bounded like any other input.
+    pub handoff_max_body_chars: usize,
     /// Cooperative unread-mail notifications (ADR-009 amendment, #1063).
     pub notifications: CoordinationNotificationsConfig,
 }
@@ -1732,6 +1740,8 @@ impl Default for CoordinationConfig {
             inbox_default_limit: 20,
             inbox_max_limit: 500,
             thread_max_messages: 500,
+            handoff_max_title_chars: 200,
+            handoff_max_body_chars: 65_536,
             notifications: CoordinationNotificationsConfig::default(),
         }
     }

@@ -18,6 +18,7 @@ recompiling** by pointing the matching key in your `daimonos.toml` at a file:
 # summary          = "~/.config/daimonos/prompts/summary.md"
 # cancelled_turn   = "~/.config/daimonos/prompts/cancelled_turn.md"
 # skill_catalog    = "~/.config/daimonos/prompts/skill_catalog.md"
+# handoff          = "~/.config/daimonos/prompts/handoff.md"
 # tool_descriptions = "~/.config/daimonos/prompts/tool_descriptions.toml"
 ```
 
@@ -50,8 +51,8 @@ daimonos --print-prompt <name>       # print one default to stdout (name is one
                                      #   of: agent_system, mcp_instructions,
                                      #   kgl_hint, summary, loop_steer,
                                      #   cancelled_turn, skill_catalog,
-                                     #   tool_descriptions)
-daimonos --dump-prompts              # scaffold all eight resources into
+                                     #   handoff, tool_descriptions)
+daimonos --dump-prompts              # scaffold all nine resources into
                                      #   ~/.config/daimonos/prompts/
 daimonos --dump-prompts /path/dir    # ...into a custom directory
 daimonos --dump-prompts --force      # overwrite existing files
@@ -96,6 +97,7 @@ does not affect `daimonos --mcp`, whose host-facing prompt is
 | `loop_steer.md` | `daimonos agent`, `chat`, ACP | Corrective steer rotated by the deterministic loop detector. |
 | `cancelled_turn.md` | `daimonos chat`, ACP | Safety note retained after cancellation and used for unresolved tool results. |
 | `skill_catalog.md` | `daimonos agent`, `chat`, ACP | Introduction prepended to the bounded metadata-only Agent Skills catalog. |
+| `handoff.md` | `daimonos agent --handoff` | First prompt of a session started from a handoff. Placeholders `{id}`, `{sender}`, `{created}`, `{title}`, `{body}` are filled in one pass. |
 | `tool_descriptions.toml` | MCP, agent, chat, ACP | Full descriptions for all tools, curated terse variants, and top-level parameter descriptions injected into JSON Schemas. |
 
 ## WARNING

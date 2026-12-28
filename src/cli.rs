@@ -165,6 +165,12 @@ pub struct AgentArgs {
         ]
     )]
     pub resume: Option<String>,
+    /// Start a fresh session from a handoff another agent left with the
+    /// `handoff` tool: its body becomes the first prompt. Give the handoff id,
+    /// or `latest` for the newest unclaimed one. Claims the handoff;
+    /// --dry-run only previews it.
+    #[arg(long, value_name = "ID|latest", conflicts_with_all = ["task", "resume"])]
+    pub handoff: Option<String>,
 }
 
 #[derive(Debug, Args)]

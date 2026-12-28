@@ -326,6 +326,55 @@ Urgent mail does **not** cancel or interject into an active stream. That more
 hazardous behavior is deferred to Vikunja #1064 and remains disabled until a
 separate ADR/prototype proves history and tool-result ordering remain valid.
 
+## Amendment — Fresh-session handoffs
+
+**Status:** Accepted, 2026-12-28.
+
+### Context
+
+A person who moves work from one agent to another today asks the first agent
+to write a handoff prompt and pastes it into a new session by hand. Agent mail
+cannot carry this: a message needs a registered recipient, and the agent that
+will take the work does not exist yet.
+
+### Decision
+
+- **Store.** A handoff is a row in a new `handoff` table in the same
+  per-workspace coordination DB (D1): `sender`, `title`, `body`, `created_ts`,
+  and the first claim (`claimed_ts`, `claimed_by`). The table is created
+  `IF NOT EXISTS` on open, so `SCHEMA_VERSION` stays 1 and an older binary
+  ignores it. The workspace stays the trust boundary: a handoff reaches agents
+  on the same workspace only.
+- **Tool.** One consolidated tool, `handoff`, with `action` = `create` |
+  `list` | `claim` (constraint 4: one schema entry, not three). It is an
+  opcode-facade tool over the existing `COORD` opcode, so the internal loop and
+  MCP clients both reach it (D5). `list` returns metadata only, never bodies.
+  Title and body sizes are bounded by `[coordination] handoff_max_title_chars`
+  and `handoff_max_body_chars`; listings by the inbox limits.
+- **Claim.** A claim is one `UPDATE ... WHERE claimed_ts IS NULL`; `latest`
+  is one `UPDATE ... WHERE id = (SELECT newest unclaimed) ... RETURNING id`.
+  Two racing claimers never both win, and the first claim is never
+  overwritten (D7).
+- **Start.** `daimonos agent --handoff <id|latest>` claims the handoff and uses
+  `prompts/handoff.md`, filled in one pass, as the task. Because the task is
+  resolved before mode dispatch, print, `--dry-run`, and the interactive TUI
+  (`-i`, whose initial prompt is the task) all start the same way. `--dry-run`
+  previews without claiming. A named id that was claimed before still starts,
+  with a stderr notice naming the first claim, so a person can retry a run
+  that failed after the claim; `latest` and the `claim` action never take a
+  claimed handoff. `create` returns the exact start command.
+- **No spawning from the tool.** The `handoff` tool never starts a process or
+  a session. Starting a new agent spends model tokens and runs tools, so it
+  stays an explicit act of the person, or of a launcher they run, through the
+  start command.
+
+### Not decided here
+
+- A daemon-side watcher that starts a session daemon session for each new
+  handoff automatically.
+- Handoffs to another workspace (a cross-repo mailbox).
+- Pushing a handoff into an agent that is already running in another runtime.
+
 ## Consequences
 
 ### Positive

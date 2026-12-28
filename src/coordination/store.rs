@@ -190,6 +190,11 @@ impl CoordinationStore {
         Ok(store)
     }
 
+    /// The underlying connection, for the sibling handoff module.
+    pub(super) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
     /// In-memory store for tests. No WAL (`:memory:` doesn't support it); the
     /// busy timeout still applies.
     #[cfg(test)]
@@ -257,6 +262,12 @@ impl CoordinationStore {
                     ON reservation(agent_name, released_ts, expires_ts);",
             )
             .context("init coordination schema")?;
+        // Fresh-session handoffs (ADR-009 amendment). Additive: an extra
+        // `IF NOT EXISTS` table needs no schema-version bump, and an older
+        // binary that opens this DB ignores it.
+        self.conn
+            .execute_batch(super::handoff::HANDOFF_SCHEMA)
+            .context("init handoff schema")?;
         // Detect an incompatible on-disk version rather than mis-parsing it
         // (ADR-009 D6 / #1053 lesson 3 spirit): if a version row already exists
         // and differs from ours, refuse to open. `open_with`'s caller

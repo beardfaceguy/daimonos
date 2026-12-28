@@ -1,4 +1,4 @@
-mod coord;
+pub(crate) mod coord;
 mod diff_ops;
 pub mod exec_filter;
 mod exec_ops;

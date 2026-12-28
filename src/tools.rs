@@ -694,6 +694,30 @@ pub fn all_tools() -> Vec<ToolDef> {
             to_request: Some(|args| coord_request("list_reservations", args)),
             context_check: None,
         },
+        // Fresh-session handoffs (ADR-009 amendment): a note one agent leaves
+        // that becomes the first prompt of a new session. One consolidated tool
+        // with an `action` enum keeps the schema overhead to a single entry.
+        ToolDef {
+            name: "handoff",
+            tier: ToolTier::Full,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["create", "list", "claim"]},
+                    "sender": {"type": "string"},
+                    "title": {"type": "string"},
+                    "body": {"type": "string"},
+                    "id": {"type": "integer"},
+                    "latest": {"type": "boolean"},
+                    "claimant": {"type": "string"},
+                    "pending_only": {"type": "boolean"},
+                    "limit": {"type": "integer"}
+                },
+                "required": ["action"]
+            }),
+            to_request: Some(|args| coord_request("handoff", args)),
+            context_check: None,
+        },
         // ===================== Tier 1: Terse schema =====================
         ToolDef {
             name: "git_read",

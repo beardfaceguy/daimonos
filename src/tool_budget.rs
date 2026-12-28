@@ -52,8 +52,9 @@ use crate::path_policy::ToolFailure;
 /// tools `register_agent`, `list_agents`, `send_message`, `reply_message`,
 /// `fetch_inbox`, `mark_read`, `acknowledge`, `fetch_thread` and the advisory
 /// reservation tools `reserve_paths`, `renew_reservations`,
-/// `release_reservations`, `check_conflicts`, `list_reservations` (agent-mail /
-/// reservation store per ADR-009, not workspace file/git content); and
+/// `release_reservations`, `check_conflicts`, `list_reservations` and the
+/// fresh-session `handoff` tool (agent-mail / reservation / handoff store per
+/// ADR-009, not workspace file/git content); and
 /// `update_plan` (in-memory agent plan state).
 ///
 /// Deliberately ABSENT (refused under an input/entry budget): `edit_file` and
@@ -99,6 +100,8 @@ pub fn tool_input_budget_admitted(name: &str) -> bool {
             | "release_reservations"
             | "check_conflicts"
             | "list_reservations"
+            // Fresh-session handoffs: the same coordination store (ADR-009).
+            | "handoff"
             // In-memory agent plan state.
             | "update_plan"
     )
@@ -396,6 +399,7 @@ mod tests {
             "send_message",
             "reserve_paths",
             "list_reservations",
+            "handoff",
         ] {
             assert!(
                 tool_input_budget_admitted(name),

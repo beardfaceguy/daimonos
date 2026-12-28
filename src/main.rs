@@ -20,6 +20,7 @@ mod env_file;
 mod evidence;
 mod file_digest;
 mod frontend_state;
+mod handoff_start;
 mod headless_frontend;
 mod index;
 mod kgl;
