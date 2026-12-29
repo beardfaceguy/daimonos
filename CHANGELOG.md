@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-28
+
 ### Added
 
 - Fresh-session handoffs. An agent leaves a handoff for a new agent with the
@@ -20,6 +22,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   now 1.2.0. See the ADR-009 amendment and `docs/features.md`.
 - An API error of the `anthropic` provider names the `request-id` of the reply
   when the error text does not have it (vikunja #2082).
+
+### Changed
+
+- `daimonos agent --resume` refuses a session that 0.2.6 saved, with
+  `session_tools_changed`, because the new `handoff` tool changes the tool list.
+  Start a new session after the update.
 
 ### Fixed
 
