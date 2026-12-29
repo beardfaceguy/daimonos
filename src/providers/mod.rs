@@ -773,6 +773,19 @@ pub trait LlmProvider: Send + Sync {
         None
     }
 
+    /// The conversation of `ctx` without the thinking that the API rejected
+    /// with `error`, its answer to that request. `None` when `error` is about
+    /// something else. The adapter reads the error; the loop decides whether to
+    /// send the request again (ADR-001, vikunja #2082).
+    async fn without_rejected_thinking(
+        &self,
+        _ctx: &Context,
+        _model: &str,
+        _error: &str,
+    ) -> Option<Vec<Message>> {
+        None
+    }
+
     /// WP09 (G3, ADR-026 model fields): drain the transport observation of the
     /// most recent completion, if this provider is the WP07 controlled
     /// transport. Default `None` — legacy adapters expose no wire-level HTTP

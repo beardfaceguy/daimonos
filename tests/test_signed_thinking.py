@@ -4,6 +4,9 @@ The server applies the prefix check that Anthropic documents for Sonnet 5.6: a
 signed thinking block is valid only after the same system prompt, tools, earlier
 messages and earlier thinking that it was produced after. Otherwise it answers
 400, and the run fails.
+
+A test can also make the server refuse a signature that it accepted before, as a
+gateway did in vikunja #2082.
 """
 
 import hashlib
@@ -53,12 +56,14 @@ class _Claude(BaseHTTPRequestHandler):
         requests = self.server.requests
         requests.append({"failed": failed, "thinking": sent})
         if failed:
-            self._send(400, "application/json", json.dumps({"type": "error", "error": {
-                "type": "invalid_request_error",
-                "message": f"{failed[0]}: is bound to a different conversation",
-            }}))
+            self._refuse(f"{failed[0]}: is bound to a different conversation")
             return
-        n = len(requests)
+        position = self._refused_signature(body, len(requests))
+        if position:
+            requests[-1]["refused"] = position
+            self._refuse(f"{position}: Invalid `signature` in `thinking` block")
+            return
+        n = sum("refused" not in request for request in requests)
         signature = _digest("signed", _digest(state, "assistant"))
         # One block is redacted, which must be sent back like the others.
         if n == 3:
@@ -84,8 +89,24 @@ class _Claude(BaseHTTPRequestHandler):
         self._send(200, "text/event-stream",
                    "".join(f"data: {json.dumps(event)}\n\n" for event in events))
 
+    def _refused_signature(self, body, request):
+        """Position of the first block whose signature the server refuses."""
+        thinking = [(f"messages.{m}.content.{b}", block["signature"])
+                    for m, message in enumerate(body["messages"])
+                    for b, block in enumerate(message["content"])
+                    if block["type"] == "thinking"]
+        if request in self.server.refuse:
+            self.server.refused.add(thinking[self.server.refuse[request]][1])
+        return next((position for position, signature in thinking
+                     if signature in self.server.refused), None)
+
+    def _refuse(self, message):
+        self._send(400, "application/json", json.dumps({"type": "error", "error": {
+            "type": "invalid_request_error", "message": message}}))
+
     def _send(self, status, content_type, text):
         self.send_response(status)
+        self.send_header("request-id", f"req_{len(self.server.requests)}")
         self.send_header("content-type", content_type)
         self.end_headers()
         self.wfile.write(text.encode())
@@ -96,12 +117,14 @@ def claude(daimonos_binary, tmp_path):
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Claude)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     server.requests, server.calls = [], []
+    # Number of a request -> which of its thinking blocks to refuse from then on.
+    server.refuse, server.refused = {}, set()
     workspace = tmp_path / "ws"
     workspace.mkdir()
     for n in range(CALLS + 1):
         (workspace / f"f{n}").write_text(f"line {n} " * 1500)
 
-    def run(*args, tool_output=""):
+    def run(*args, tool_output="", exit_code=0):
         config = tmp_path / "daimonos.toml"
         config.write_text(f"[analytics]\nenabled = false\n[tool_output]\n{tool_output}\n")
         env_file = tmp_path / "agent.env"
@@ -119,7 +142,7 @@ def claude(daimonos_binary, tmp_path):
                  "DAIMONOS_AGENT_ENV": str(env_file)},
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
         )
-        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.returncode == exit_code, result.stdout + result.stderr
         return json.loads(result.stdout)
 
     yield server, run
@@ -156,3 +179,44 @@ def test_dropped_result_drops_the_thinking_after_it(claude):
     run(tool_output="intra_turn_result_budget_tokens = 5000")
     assert not any(r["failed"] for r in server.requests)
     assert len(server.requests) == CALLS + 1
+
+
+def test_refused_signature_costs_only_that_thinking_and_the_thinking_after_it(claude, tmp_path):
+    server, run = claude
+    server.calls = _reads(5)
+    server.refuse = {5: 1}
+    result = run("--session-id", "s1")
+    assert result["stop_reason"] == "end_turn"
+    # Request 5 is refused. Its second attempt keeps the first block only.
+    assert [r["thinking"] for r in server.requests] == [0, 1, 2, 3, 4, 1, 2]
+    # The refused request did no work, so the totals are still known.
+    assert result["usage"]["output_tokens"] == 6
+
+    # The saved session does not send the refused block again.
+    run("--resume", "s1")
+    assert [r["thinking"] for r in server.requests[7:]] == [3]
+    assert sum("refused" in r for r in server.requests) == 1
+
+    logs = "".join(path.read_text() for path in (tmp_path / ".local/state/daimonos/logs").iterdir())
+    warning = [line for line in logs.splitlines() if "provider_rejected_thinking" in line]
+    assert len(warning) == 1 and json.loads(warning[0])["level"] == "WARN"
+    assert "messages.3.content.0" in warning[0] and "req_5" in warning[0]
+
+
+def test_a_second_refusal_in_a_row_ends_the_run(claude):
+    server, run = claude
+    server.calls = _reads(5)
+    server.refuse = {5: 1, 6: 0}
+    result = run(exit_code=1)
+    assert result["stop_reason"] == "error"
+    assert "Invalid `signature` in `thinking` block" in result["error_message"]
+    assert "req_6" in result["error_message"]
+    assert len(server.requests) == 6
+
+
+def test_a_later_refusal_is_handled_again(claude):
+    server, run = claude
+    server.calls = _reads(5)
+    server.refuse = {3: 1, 5: 0}
+    assert run()["stop_reason"] == "end_turn"
+    assert [r["thinking"] for r in server.requests] == [0, 1, 2, 1, 2, 0, 1, 2]
