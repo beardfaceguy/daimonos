@@ -780,6 +780,103 @@ impl StreamState {
     }
 }
 
+/// Explain a reply with an error status.
+async fn error_response(resp: reqwest::Response) -> LlmResponse {
+    let status = resp.status();
+    // Anthropic support asks for this id. The body usually has it too, but a
+    // gateway can leave it out there (vikunja #2082).
+    let request_id = resp
+        .headers()
+        .get("request-id")
+        .and_then(|id| id.to_str().ok())
+        .map(str::to_owned);
+    let body = resp.text().await.unwrap_or_default();
+    let mut full = format!("API {status}: {body}");
+    if let Some(id) = request_id.filter(|id| !body.contains(id)) {
+        full.push_str(&format!(" (request-id: {id})"));
+    }
+    let response = if is_context_overflow_error(&body) {
+        LlmResponse::context_overflow_error(full)
+    } else if super::is_retryable_status(status.as_u16()) {
+        // #1240: classify transient upstream failures here so core can
+        // retry without inspecting provider phrasing (ADR-001).
+        LlmResponse::retryable_error(full)
+    } else {
+        LlmResponse::error(full)
+    };
+    response.with_http_status(status.as_u16())
+}
+
+// --- Rejected thinking (vikunja #2082) ---
+
+/// The message and block in an error like ``messages.11.content.0: Invalid
+/// `signature` in `thinking` block``. A longer form of the same error says that
+/// the block is bound to a different conversation.
+fn rejected_thinking_position(error: &str) -> Option<(usize, usize)> {
+    let before = error
+        .split_once(": Invalid `signature` in `thinking` block")?
+        .0;
+    let position = &before[before.rfind("messages.")?..];
+    let mut parts = position.split('.').skip(1);
+    let message = parts.next()?.parse().ok()?;
+    let block = parts.nth(1)?.parse().ok()?;
+    Some((message, block))
+}
+
+/// The signed block of `ctx` that a request sent as block `block` of message
+/// `message`, as positions in `ctx`.
+fn sent_thinking(ctx: &Context, message: usize, block: usize) -> Option<(usize, usize)> {
+    let (messages, _) = SentPrefix::of_request(PROVIDER_STATE, ctx);
+    let sent: Vec<_> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| message_to_anthropic(m, false).is_some())
+        .collect();
+    // The API counts two messages of one role in a row as one, so then its
+    // position can mean another block.
+    if sent.windows(2).any(|pair| pair[0].1.role == pair[1].1.role) {
+        return None;
+    }
+    let (index, message) = *sent.get(message)?;
+    let content = &message.content;
+    let (at, _) = content
+        .iter()
+        .enumerate()
+        .filter(|(i, b)| content_block_to_anthropic(b, content.get(i + 1), None).is_some())
+        .nth(block)?;
+    let signature = thinking_signature(content.get(at + 1))?;
+    let original = ctx.messages[index]
+        .content
+        .iter()
+        .position(|b| thinking_signature(Some(b)) == Some(signature))?;
+    Some((index, original))
+}
+
+/// The messages of `ctx` without the thinking that `error` names. Thinking that
+/// was produced after it is then no longer valid, so `SentPrefix` leaves it out.
+///
+/// Without a clear position, all signed thinking goes, as Anthropic documents.
+/// The text of the thinking stays in the history; without a signature it is
+/// never sent.
+fn without_rejected_thinking(ctx: &Context, error: &str) -> Option<Vec<Message>> {
+    let (message, block) = rejected_thinking_position(error)?;
+    let mut messages = ctx.messages.clone();
+    if let Some((message, block)) = sent_thinking(ctx, message, block) {
+        messages[message].content.remove(block);
+        return Some(messages);
+    }
+    let mut removed = false;
+    for message in &mut messages {
+        message.content.retain(|block| {
+            let signed = matches!(block, ContentBlock::ProviderState { provider, .. }
+                if provider == PROVIDER_STATE);
+            removed |= signed;
+            !signed
+        });
+    }
+    removed.then_some(messages)
+}
+
 // --- Provider ---
 
 pub struct AnthropicProvider {
@@ -843,6 +940,15 @@ impl LlmProvider for AnthropicProvider {
         true
     }
 
+    async fn without_rejected_thinking(
+        &self,
+        ctx: &Context,
+        _model: &str,
+        error: &str,
+    ) -> Option<Vec<Message>> {
+        without_rejected_thinking(ctx, error)
+    }
+
     async fn complete(&self, ctx: &Context, opts: &CompleteOpts) -> LlmResponse {
         let (request, prefix) = build_request_with_cache(ctx, opts, self.prompt_cache);
 
@@ -868,19 +974,8 @@ impl LlmProvider for AnthropicProvider {
             Ok(r) => r,
         };
 
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            let full = format!("API {status}: {body}");
-            if is_context_overflow_error(&body) {
-                return LlmResponse::context_overflow_error(full).with_http_status(status.as_u16());
-            }
-            // #1240: classify transient upstream failures here so core can
-            // retry without inspecting provider phrasing (ADR-001).
-            if super::is_retryable_status(status.as_u16()) {
-                return LlmResponse::retryable_error(full).with_http_status(status.as_u16());
-            }
-            return LlmResponse::error(full).with_http_status(status.as_u16());
+        if !resp.status().is_success() {
+            return error_response(resp).await;
         }
 
         let raw: AnthropicResponse = match resp.json().await {
@@ -942,19 +1037,8 @@ impl LlmProvider for AnthropicProvider {
             Ok(r) => r,
         };
 
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            let full = format!("API {status}: {body}");
-            if is_context_overflow_error(&body) {
-                return LlmResponse::context_overflow_error(full).with_http_status(status.as_u16());
-            }
-            // #1240: classify transient upstream failures here so core can
-            // retry without inspecting provider phrasing (ADR-001).
-            if super::is_retryable_status(status.as_u16()) {
-                return LlmResponse::retryable_error(full).with_http_status(status.as_u16());
-            }
-            return LlmResponse::error(full).with_http_status(status.as_u16());
+        if !resp.status().is_success() {
+            return error_response(resp).await;
         }
 
         let mut events = resp.bytes_stream().eventsource();
@@ -1585,6 +1669,159 @@ mod tests {
 
         let bad_request = respond_with("400 Bad Request").await;
         assert!(!bad_request.retryable, "400 must not be retryable");
+    }
+
+    /// vikunja #2082: a gateway can leave the request id out of the body.
+    #[tokio::test]
+    async fn an_error_names_the_request_id_once() {
+        async fn error_with_body(body: &'static str) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    assert_ne!(stream.read_buf(&mut head).await.unwrap(), 0);
+                }
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nrequest-id: req_7\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            });
+            let provider = AnthropicProvider::new("k").with_base_url(url);
+            let ctx = conversation_with_thinking(&[]);
+            let response = provider.complete(&ctx, &CompleteOpts::default()).await;
+            response.error_message.unwrap()
+        }
+
+        assert_eq!(
+            error_with_body("no").await,
+            "API 400 Bad Request: no (request-id: req_7)"
+        );
+        let named = error_with_body(r#"{"request_id":"req_7"}"#).await;
+        assert_eq!(named.matches("req_7").count(), 1, "{named}");
+    }
+
+    fn context_of(messages: Vec<Message>) -> Context {
+        Context {
+            messages,
+            system: None,
+            tools: vec![],
+            stable_prefix_len: 0,
+        }
+    }
+
+    /// A question, then one signed reply and one more question for each name.
+    fn conversation_with_thinking(names: &[&str]) -> Context {
+        let mut ctx = context_of(vec![Message::user("start")]);
+        for name in names {
+            let (_, prefix) = SentPrefix::of_request(PROVIDER_STATE, &ctx);
+            let mut content = vec![
+                ContentBlock::Thinking(format!("thought {name}")),
+                ContentBlock::ProviderState {
+                    provider: PROVIDER_STATE.into(),
+                    data: json!({"type": THINKING_SIGNATURE_STATE, "signature": name}),
+                },
+                ContentBlock::Text("reply".into()),
+            ];
+            prefix.bind(&mut content);
+            ctx.messages.push(Message {
+                role: Role::Assistant,
+                content,
+            });
+            ctx.messages.push(Message::user("next"));
+        }
+        ctx
+    }
+
+    fn sent_signatures(ctx: &Context) -> Vec<String> {
+        let request = serde_json::to_value(build_request(ctx, &CompleteOpts::default())).unwrap();
+        let messages = request["messages"].as_array().unwrap();
+        let blocks = messages
+            .iter()
+            .flat_map(|m| m["content"].as_array().unwrap());
+        blocks
+            .filter_map(|block| block["signature"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    fn rejection(position: &str) -> String {
+        format!(
+            "API 400 Bad Request: {{\"message\":\"{position}: Invalid `signature` in `thinking` block\"}}"
+        )
+    }
+
+    fn after_rejection(ctx: &Context, error: &str) -> Option<Vec<String>> {
+        let messages = without_rejected_thinking(ctx, error)?;
+        Some(sent_signatures(&context_of(messages)))
+    }
+
+    #[test]
+    fn rejected_thinking_goes_with_all_thinking_after_it() {
+        let ctx = conversation_with_thinking(&["a", "b", "c"]);
+        assert_eq!(sent_signatures(&ctx), ["a", "b", "c"]);
+        let after = |position| after_rejection(&ctx, &rejection(position)).unwrap();
+        assert_eq!(after("messages.5.content.0"), ["a", "b"]);
+        assert_eq!(after("messages.3.content.0"), ["a"]);
+        assert!(after("messages.1.content.0").is_empty());
+
+        let bound = "messages.3.content.0: Invalid `signature` in `thinking` block. \
+                     The block is bound to a different conversation.";
+        assert_eq!(after_rejection(&ctx, bound).unwrap(), ["a"]);
+    }
+
+    /// The history can hold a message that is not sent, so positions differ.
+    #[test]
+    fn a_rejected_position_counts_sent_messages_only() {
+        let mut ctx = conversation_with_thinking(&["a", "b", "c"]);
+        let unsent = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Thinking("unsigned".into())],
+        };
+        // Bind the replies again, now after the added message.
+        ctx.messages.insert(0, unsent);
+        for i in [2, 4, 6] {
+            let before = context_of(ctx.messages[..i].to_vec());
+            let (_, prefix) = SentPrefix::of_request(PROVIDER_STATE, &before);
+            prefix.bind(&mut ctx.messages[i].content);
+        }
+        assert_eq!(sent_signatures(&ctx), ["a", "b", "c"]);
+        let after = after_rejection(&ctx, &rejection("messages.3.content.0"));
+        assert_eq!(after.unwrap(), ["a"]);
+    }
+
+    #[test]
+    fn an_unclear_position_drops_all_thinking() {
+        let ctx = conversation_with_thinking(&["a", "b"]);
+        // The text of the reply, and a message that does not exist.
+        for position in ["messages.1.content.1", "messages.9.content.0"] {
+            assert!(after_rejection(&ctx, &rejection(position))
+                .unwrap()
+                .is_empty());
+        }
+        // The API counts two user messages in a row as one.
+        let mut ctx = conversation_with_thinking(&["a", "b"]);
+        ctx.messages.push(Message::user("one more"));
+        let after = after_rejection(&ctx, &rejection("messages.3.content.0"));
+        assert!(after.unwrap().is_empty());
+    }
+
+    #[test]
+    fn other_errors_keep_the_thinking() {
+        let ctx = conversation_with_thinking(&["a"]);
+        for error in [
+            "API 400 Bad Request: messages.1.content.0: `thinking` blocks cannot be modified",
+            "API 400 Bad Request: messages.1.content.1.text: Field required",
+            ": Invalid `signature` in `thinking` block",
+            "",
+        ] {
+            assert!(after_rejection(&ctx, error).is_none(), "{error}");
+        }
+        // Nothing to leave out, so the same request would fail again.
+        let ctx = conversation_with_thinking(&[]);
+        assert!(after_rejection(&ctx, &rejection("messages.1.content.0")).is_none());
     }
 
     #[tokio::test]

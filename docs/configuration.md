@@ -692,6 +692,11 @@ earlier message, the system prompt, or the tools change, the `anthropic` and
 `openrouter` providers leave out the signed thinking that came after the change.
 Claude then continues without that reasoning (vikunja #2079).
 
+If the API rejects a signature all the same, the `anthropic` provider leaves out
+that thinking and all thinking after it for the rest of the session, and the
+request is sent again once. The log then has a warning with the event
+`provider_rejected_thinking` (vikunja #2082).
+
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `directory` | `~/.daimonos/tool-output` | Managed full-output directory; files are mode `0600` under a mode `0700` directory |

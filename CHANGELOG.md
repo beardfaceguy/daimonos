@@ -18,6 +18,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   (`[prompts] handoff`); the size limits are `[coordination]
   handoff_max_title_chars` and `handoff_max_body_chars`. The tool contract is
   now 1.2.0. See the ADR-009 amendment and `docs/features.md`.
+- An API error of the `anthropic` provider names the `request-id` of the reply
+  when the error text does not have it (vikunja #2082).
+
+### Fixed
+
+- A run on the `anthropic` provider ended when the API rejected the signature of
+  earlier thinking ("Invalid `signature` in `thinking` block"), also when it had
+  accepted the same signature before. Daimonos now leaves out that thinking and
+  all thinking after it, and sends the request again once. The thinking stays
+  out for the rest of the session. The log has a warning with the event
+  `provider_rejected_thinking`. If the second request is rejected too, the run
+  ends with the error as before (vikunja #2082).
 
 ## [0.2.6] - 2026-12-28
 

@@ -152,6 +152,16 @@ impl LlmProvider for MultiProvider {
         adapter.thinking_levels(slug).await
     }
 
+    async fn without_rejected_thinking(
+        &self,
+        ctx: &Context,
+        model: &str,
+        error: &str,
+    ) -> Option<Vec<super::Message>> {
+        let (adapter, slug) = self.route(model).await;
+        adapter.without_rejected_thinking(ctx, slug, error).await
+    }
+
     /// Merged catalog in adapter order (primary's models first), deduped
     /// first-wins — the same precedence the routing table uses. `None` only
     /// when every adapter's catalog is unavailable.
@@ -284,6 +294,16 @@ mod tests {
                 .unwrap()
                 .push((self.label.to_string(), opts.model.clone()));
             LlmResponse::error("probe")
+        }
+
+        async fn without_rejected_thinking(
+            &self,
+            _ctx: &Context,
+            model: &str,
+            error: &str,
+        ) -> Option<Vec<crate::providers::Message>> {
+            let answer = format!("{} {model} {error}", self.label);
+            Some(vec![crate::providers::Message::user(answer)])
         }
 
         async fn list_models(&self) -> Option<Vec<String>> {
@@ -445,6 +465,19 @@ mod tests {
             Some(vec![crate::providers::ThinkingLevel::Low])
         );
         assert_eq!(router.thinking_levels("claude-opus-5").await, None);
+    }
+
+    #[tokio::test]
+    async fn rejected_thinking_goes_to_the_adapter_of_the_model() {
+        let (router, _) = probes();
+        for (model, answer) in [
+            ("claude-opus-5", "anthropic claude-opus-5 e"),
+            ("openai:gpt-5", "openai gpt-5 e"),
+        ] {
+            let kept = router.without_rejected_thinking(&ctx(), model, "e").await;
+            let text = format!("{:?}", kept.unwrap()[0].content);
+            assert_eq!(text, format!("[Text({answer:?})]"));
+        }
     }
 
     #[tokio::test]

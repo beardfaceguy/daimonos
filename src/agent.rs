@@ -1107,6 +1107,9 @@ async fn run_inner(
     // advanced along `provider_retry.failover_models`. Sticky for the rest of
     // the turn.
     let mut failover_model: Option<String> = None;
+    // #2082: the last request was sent again without rejected thinking. A
+    // second rejection in a row ends the run.
+    let mut resent_without_thinking = false;
     // #1239: per-turn workspace checkpoints. Built once per run; `None` keeps
     // the loop free of any checkpoint work at all when disabled.
     let (checkpoints, checkpoint_keep) = {
@@ -1462,6 +1465,40 @@ async fn run_inner(
                     script_ops_max,
                 }),
             );
+        }
+
+        // #2082: the API can reject the signature of earlier thinking that it
+        // accepted before. Claude can go on without that thinking, so drop it
+        // from the history and send the request again. A new pass of the loop
+        // counts it like any other request.
+        if resp.stop_reason != StopReason::Error {
+            resent_without_thinking = false;
+        } else if !resent_without_thinking {
+            let error = resp.error_message.as_deref().unwrap_or_default();
+            if let Some(kept) = provider
+                .without_rejected_thinking(&ctx, &opts.model, error)
+                .await
+            {
+                tracing::warn!(
+                    target: "daimonos::agent",
+                    event = "provider_rejected_thinking",
+                    model = %opts.model,
+                    ordinal,
+                    error,
+                    "the provider rejected earlier thinking; sending the request again without it"
+                );
+                if let Some(notice) = &config.on_provider_notice {
+                    notice(&format!(
+                        "the provider rejected earlier thinking \u{2014} continuing without it: {error}"
+                    ));
+                }
+                resent_without_thinking = true;
+                // These were meant for the reply that did not come.
+                pending_steer = steer_text;
+                force_thinking_off = opts.thinking == ThinkingLevel::Off;
+                messages = kept;
+                continue;
+            }
         }
 
         // Assistant turn appended BEFORE tool results (Anthropic API
@@ -4145,6 +4182,60 @@ mod tests {
         // The saved conversation has only the prompt and the answer.
         assert_eq!(result.messages.len(), 2, "{:?}", result.messages);
         assert_eq!(last_assistant_text(&result.messages), "answer");
+    }
+
+    /// Rejects thinking on every call, and always has some to leave out.
+    struct RejectsThinking {
+        calls: Mutex<u32>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for RejectsThinking {
+        async fn complete(&self, _ctx: &Context, _opts: &CompleteOpts) -> LlmResponse {
+            *self.calls.lock().unwrap() += 1;
+            LlmResponse::error("rejected").uncharged()
+        }
+
+        async fn without_rejected_thinking(
+            &self,
+            ctx: &Context,
+            _model: &str,
+            _error: &str,
+        ) -> Option<Vec<Message>> {
+            Some(ctx.messages.clone())
+        }
+    }
+
+    /// vikunja #2082: the second request without the rejected thinking counts
+    /// against the request limit of a run with a final output.
+    #[tokio::test]
+    async fn resending_without_thinking_keeps_to_the_request_limit() {
+        use crate::structured_output::{FinalOutputOutcome, FinalOutputSpec};
+        for (limit, calls) in [(1, 1), (2, 2), (9, 2)] {
+            let provider = RejectsThinking {
+                calls: Mutex::new(0),
+            };
+            let schema = serde_json::json!({"type": "object"});
+            let spec = FinalOutputSpec::compile("answer", "", schema, 0, Some(limit)).unwrap();
+            let sink = Arc::new(Mutex::new(None));
+            let config = AgentConfig {
+                final_output: Some(spec.into()),
+                final_output_sink: Some(Arc::clone(&sink)),
+                ..AgentConfig::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            run(
+                &provider,
+                shared(session_in(dir.path())),
+                vec![Message::user("hi")],
+                &config,
+            )
+            .await;
+            assert_eq!(*provider.calls.lock().unwrap(), calls, "limit {limit}");
+            let outcome = sink.lock().unwrap().take().unwrap();
+            let limited = matches!(outcome, FinalOutputOutcome::RequestLimit(_));
+            assert_eq!(limited, limit == 1, "limit {limit}");
+        }
     }
 
     /// Fails the first `failures` calls with a transient error, then succeeds.
