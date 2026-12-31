@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.8] - 2026-12-31
+
 ### Added
 
 - `append_file(path, content)` is a function in `execute_script`, like
