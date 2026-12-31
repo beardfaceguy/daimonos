@@ -111,7 +111,7 @@ impl SentPrefix {
 
 /// The version in a Claude model name: `(5, 6)` for `claude-opus-5-6` and for
 /// `anthropic/claude-sonnet-5.6`, `(4, 0)` for `claude-opus-4-20250514`.
-fn claude_version(model: &str) -> Option<(u32, u32)> {
+pub(super) fn claude_version(model: &str) -> Option<(u32, u32)> {
     let mut parts = model
         .split_once("claude-")?
         .1

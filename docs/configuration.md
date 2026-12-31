@@ -509,8 +509,24 @@ OpenAI the level is sent as `reasoning.effort`; note that its Responses
 contract tops out at `xhigh`, so `max` is mapped conservatively onto the
 same `xhigh` wire value — the two are therefore indistinguishable at that
 provider (pick `xhigh` unless you specifically want `max` to mean the
-maximum on a provider that exposes a distinct level). Provider defaults and
-the Anthropic adaptive thinking behavior are unchanged by this key.
+maximum on a provider that exposes a distinct level).
+
+On native Anthropic the level is sent as `output_config.effort`, next to
+adaptive thinking on the models that have it. The effort applies to the whole
+reply, not only to the thinking. Not every model accepts every level:
+
+| Level | Sent as |
+| ----- | ------- |
+| `minimal`, `low` | `low` |
+| `medium`, `high` | the same name |
+| `xhigh` | `xhigh` on Claude 4.7 and later, otherwise `high` |
+| `max` | `max` on Claude 4.6 and later and on Mythos Preview, otherwise `high` |
+| `off` | thinking turned off, without an effort. Models that always think (Fable, Mythos, and Opus and Sonnet from 5.5) get `low` instead |
+
+Models without effort (Sonnet 4.5, Haiku 4.5, and older ones, except Opus 4.5)
+get no such field, and the level has no effect on them. When the key is absent,
+`medium` is sent, also to models whose own default is `high`, such as Opus 5,
+Sonnet 5.5, and Fable. Set `high` to get their default.
 
 On OpenRouter the level is sent as the unified `reasoning` object:
 `reasoning.effort` with the same level name, or `reasoning.enabled=false`

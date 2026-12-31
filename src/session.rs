@@ -41,6 +41,10 @@ pub struct Session {
     pub exec_usage: HashMap<String, u32>,
     /// Tracks content hashes of files the model has already read, keyed by canonical path.
     pub read_cache: HashMap<PathBuf, ReadCacheEntry>,
+    /// Set while `execute_script` runs an operation. Its result goes to the
+    /// script and not to the model, so a read does not use `read_cache`
+    /// (vikunja #2189).
+    pub script_operation: bool,
     /// Tools currently exposed in list_tools. Core tools are always present;
     /// extended tools are added on first use or via `list_all_tools`.
     pub exposed_tools: HashSet<String>,
@@ -153,6 +157,7 @@ impl Session {
             cfg,
             exec_usage: HashMap::new(),
             read_cache: HashMap::new(),
+            script_operation: false,
             exposed_tools: tools::initial_exposed_tools(),
             tools_changed: false,
             used_tools: HashSet::new(),

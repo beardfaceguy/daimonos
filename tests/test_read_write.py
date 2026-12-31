@@ -19,6 +19,23 @@ def test_write_and_read_roundtrip(daimonos):
     assert content["lines"] == 3
 
 
+def test_script_reads_always_return_content(daimonos):
+    """vikunja #2189, and `append_file` as a script function (#2188)."""
+    code = """
+write_file("s.txt", "one ")
+append_file("s.txt", "two")
+result = [read_file("s.txt")["content"], read_file("s.txt")["content"]]
+"""
+    result = daimonos.call_tool("execute_script", {"code": code})
+    assert json.loads(result["content"][0]["text"])["result"] == ["one two", "one two"]
+
+    # The model has not seen the text yet, so only the second direct read is short.
+    reads = [daimonos.call_tool("read_file", {"path": "s.txt"}) for _ in range(2)]
+    reads = [json.loads(read["content"][0]["text"]) for read in reads]
+    assert reads[0]["content"] == "one two"
+    assert reads[1] == {"unchanged": True, "lines": 1}
+
+
 def test_read_with_offset_and_limit(daimonos):
     daimonos.call_tool("write_file", {
         "path": "lines.txt",

@@ -65,7 +65,7 @@ fn text_response(session: &mut Session, path: &Path, op: &Op, content: &str) -> 
     let total_lines = content.lines().count();
     let offset = op.n.unwrap_or(0).max(0) as usize;
     let limit = op.n2.unwrap_or(0);
-    if offset == 0 && limit <= 0 {
+    if offset == 0 && limit <= 0 && !session.script_operation {
         if session.check_read_cache(path, content).is_some() {
             return Response::ok(json!({"unchanged": true, "lines": total_lines}))
                 .read_dedup()

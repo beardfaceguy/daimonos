@@ -729,7 +729,9 @@ fn dispatch_request(request: Request, label: &str) -> Result<Response, anyhow::E
                 // the lock; clear it before release so it never leaks to a
                 // concurrent top-level call. begin_tool_operation inherits it.
                 s.set_operation_budget(budget.clone());
+                s.script_operation = true;
                 let resp = ops::dispatch(&mut s, request).await;
+                s.script_operation = false;
                 s.set_operation_budget(None);
                 if let Some(analytics) = s.analytics.clone() {
                     let resp_chars = response_chars(&resp);
@@ -1386,6 +1388,12 @@ fn tool_functions(builder: &mut GlobalsBuilder) {
         response_to_starlark_dict(resp, heap)
     }
 
+    fn append_file<'v>(path: &str, content: &str, heap: &'v Heap) -> anyhow::Result<Dict<'v>> {
+        let args = serde_json::json!({"path": path, "content": content});
+        let resp = dispatch_tool_by_name("append_file", &args)?;
+        response_to_starlark_dict(resp, heap)
+    }
+
     fn edit_file<'v>(
         path: &str,
         edits: UnpackList<String>,
@@ -1735,6 +1743,7 @@ pub fn tool_signatures_filtered(confined: bool, allow: &dyn Fn(&str) -> bool) ->
     let sigs = [
         "def read_file(path: str, *, offset: int = None, limit: int = None) -> dict: ...",
         "def write_file(path: str, content: str) -> dict: ...",
+        "def append_file(path: str, content: str) -> dict: ...",
         "def edit_file(path: str, edits: list[str]) -> dict: ...",
         "def search(pattern: str, *, mode: str = \"content\", path: str = None, glob: str = None, max_results: int = None) -> dict: ...",
         "def exec(command: str, args: list[str] = [], *, cwd: str = None) -> dict: ...",
@@ -2452,6 +2461,71 @@ result = data["content"]
         assert_eq!(result.value, serde_json::json!("hello starlark"));
     }
 
+    /// vikunja #2188: only `tool("append_file", ...)` worked.
+    #[tokio::test]
+    async fn execute_append_file_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Arc::new(Mutex::new(Session::new(
+            dir.path().to_path_buf(),
+            Arc::new(Config::default()),
+        )));
+        let code = r#"
+write_file("log.txt", "one\n")
+append_file("log.txt", "two\n")
+result = append_file(path="log.txt", content="three\n")
+"#;
+        let result = execute(code, session, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(result.value["appended_bytes"], 6);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("log.txt")).unwrap(),
+            "one\ntwo\nthree\n"
+        );
+    }
+
+    /// vikunja #2189: the second read had no `content`. A read in a script must
+    /// not mark the file as seen either, because the model does not get the text.
+    #[tokio::test]
+    async fn execute_repeated_read_returns_content() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        let session = Arc::new(Mutex::new(Session::new(
+            dir.path().to_path_buf(),
+            Arc::new(Config::default()),
+        )));
+        let direct_read = || async {
+            let request = tools::build_request("read_file", &serde_json::json!({"path": "a.txt"}))
+                .unwrap()
+                .unwrap();
+            let mut session = session.lock().await;
+            ops::dispatch(&mut session, request).await.d.unwrap()
+        };
+        let code = r#"
+result = [
+    read_file("a.txt")["content"],
+    read_file("a.txt")["content"],
+    tool("read_file", path="a.txt")["content"],
+    try_tool("read_file", path="a.txt")["result"]["content"],
+]
+"#;
+        let expected = serde_json::json!(["hello", "hello", "hello", "hello"]);
+
+        let result = execute(code, session.clone(), Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(result.value, expected);
+
+        assert_eq!(direct_read().await["content"], "hello");
+        assert_eq!(direct_read().await["unchanged"], true);
+
+        let result = execute(code, session.clone(), Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(result.value, expected, "after direct reads");
+        assert_eq!(direct_read().await["unchanged"], true);
+    }
+
     #[tokio::test]
     async fn execute_prompt_read_transform_write_idiom_is_runnable() {
         let dir = tempfile::tempdir().unwrap();
@@ -2600,6 +2674,7 @@ result = {"lines": lines, "status": "ok"}
         let sigs = tool_signatures();
         assert!(sigs.contains("read_file"));
         assert!(sigs.contains("write_file"));
+        assert!(sigs.contains("def append_file(path: str, content: str)"));
         assert!(sigs.contains("edit_file"));
         assert!(sigs.contains("search"));
         assert!(sigs.contains("exec"));

@@ -54,7 +54,8 @@ class _Claude(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         state, failed, sent = _check(body)
         requests = self.server.requests
-        requests.append({"failed": failed, "thinking": sent})
+        requests.append({"failed": failed, "thinking": sent, "settings": (
+            body.get("thinking"), body.get("output_config"))})
         if failed:
             self._refuse(f"{failed[0]}: is bound to a different conversation")
             return
@@ -124,7 +125,7 @@ def claude(daimonos_binary, tmp_path):
     for n in range(CALLS + 1):
         (workspace / f"f{n}").write_text(f"line {n} " * 1500)
 
-    def run(*args, tool_output="", exit_code=0):
+    def run(*args, tool_output="", exit_code=0, level=None):
         config = tmp_path / "daimonos.toml"
         config.write_text(f"[analytics]\nenabled = false\n[tool_output]\n{tool_output}\n")
         env_file = tmp_path / "agent.env"
@@ -133,6 +134,7 @@ def claude(daimonos_binary, tmp_path):
             "DAIMONOS_AGENT_API_KEY=test", "DAIMONOS_AGENT_APPROVAL_MODE=auto",
             f"DAIMONOS_AGENT_BASE_URL=http://127.0.0.1:{server.server_port}",
             "DAIMONOS_AGENT_COMPACTION=off",
+            *([f"DAIMONOS_AGENT_THINKING={level}"] if level else []),
         ]) + "\n")
         env_file.chmod(0o600)
         result = subprocess.run(
@@ -152,6 +154,19 @@ def claude(daimonos_binary, tmp_path):
 
 def _reads(count):
     return [("read_file", {"path": f"f{n}"}) for n in range(1, count + 1)]
+
+
+@pytest.mark.parametrize("level, thinking, effort", [
+    (None, {"type": "adaptive"}, "medium"),
+    ("high", {"type": "adaptive"}, "high"),
+    ("off", None, "low"),
+])
+def test_thinking_level_is_sent_as_effort(claude, level, thinking, effort):
+    """vikunja #2187. This model cannot turn thinking off."""
+    server, run = claude
+    server.calls = _reads(1)
+    run(level=level)
+    assert [r["settings"] for r in server.requests] == [(thinking, {"effort": effort})] * 2
 
 
 def test_unchanged_conversation_keeps_all_signed_thinking(claude):

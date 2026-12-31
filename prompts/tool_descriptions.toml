@@ -4,7 +4,7 @@
 # supply descriptions for top-level JSON Schema properties.
 
 [read_file]
-full = """Read file. Returns {content, lines} or {unchanged:true, lines} if already read and unmodified."""
+full = """Read file. Returns {content, lines} or, for a direct call only, {unchanged:true, lines} if already read and unmodified."""
 terse = """Read file → {content, lines}."""
 
 [read_file.parameters]

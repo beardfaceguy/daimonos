@@ -178,8 +178,8 @@ levels:
   `off` is listed unless the catalog marks reasoning as mandatory.
 - **Native OpenAI** lists `off` through `xhigh`. `max` is omitted because it
   is sent as `xhigh`.
-- **Native Anthropic** shows no dropdown, because it sends the same adaptive
-  thinking for every level above `off`.
+- **Native Anthropic** shows no dropdown yet. Set the level with
+  `DAIMONOS_AGENT_THINKING`.
 
 The session starts at `DAIMONOS_AGENT_THINKING` (default `medium`). If the
 model does not offer that level, the dropdown snaps to the nearest offered

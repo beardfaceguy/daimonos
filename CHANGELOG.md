@@ -7,6 +7,40 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- `append_file(path, content)` is a function in `execute_script`, like
+  `write_file`. Before, only `tool("append_file", ...)` worked (vikunja #2188).
+
+### Changed
+
+- **The `anthropic` provider now sends the thinking level**
+  (`DAIMONOS_AGENT_THINKING`) as `output_config.effort`. Before, every level
+  above `off` sent the same request. Without the setting, `medium` is sent. This
+  lowers the effort of models whose own default is `high`, such as Opus 5,
+  Sonnet 5.5, and Fable. Set `high` to keep it. Opus 5.5, Opus 5.6, and Sonnet
+  5.6 have `medium` as their default, so nothing changes for them without the
+  setting. See `docs/configuration.md` for the levels of each model (vikunja
+  #2187).
+- With the level `off`, the `anthropic` provider sends the effort `low` to models
+  that cannot turn thinking off. This also applies to the summary requests of
+  compaction (vikunja #2187).
+- `daimonos agent --resume` refuses a session that 0.2.7 saved, with
+  `session_tools_changed`, because the tool descriptions changed. Start a new
+  session after the update.
+
+### Fixed
+
+- `read_file` in `execute_script` returned no `content` when the file was read
+  before and had not changed. It now always returns the content. A read in a
+  script also no longer makes a later direct `read_file` answer `unchanged`,
+  because the model has not seen the text (vikunja #2189).
+- The level `off` did not turn off thinking for Sonnet 5 and Haiku 5.5 on the
+  `anthropic` provider (vikunja #2187).
+- Haiku 5.5 and Mythos models on the `anthropic` provider got the general output
+  limit of 8,192 tokens, although they think by default. They now get the limit
+  of the other thinking models, 32,000 (vikunja #2187).
+
 ## [0.2.7] - 2026-12-28
 
 ### Added
