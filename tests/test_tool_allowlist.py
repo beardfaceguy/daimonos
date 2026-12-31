@@ -223,6 +223,16 @@ def test_script_inner_opcode_write_is_refused(daimonos_factory, tmp_path):
     assert not target.exists()
 
 
+def test_script_inner_append_is_refused(daimonos_factory, tmp_path):
+    """The same for `append_file(...)` (vikunja #2188)."""
+    allowlist = _write_allowlist(tmp_path, COMPOSITE_SET)
+    client = daimonos_factory(tmp_path, args=["--tool-allowlist", str(allowlist)])
+    result = client.call_tool("execute_script", {"code": 'result = append_file("a.txt", "x")'})
+    text = result["content"][0]["text"]
+    assert NOT_ALLOWED in text, text
+    assert not (tmp_path / "a.txt").exists()
+
+
 def test_unlisted_execute_script_is_refused_whole(daimonos_factory, tmp_path):
     """A composite not on the list is refused outright, before any Starlark
     runs."""

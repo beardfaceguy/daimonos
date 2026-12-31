@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::signed_thinking::{accepts_temperature, always_thinks, SentPrefix};
+use super::signed_thinking::{accepts_temperature, always_thinks, claude_version, SentPrefix};
 use super::{
     resolve_max_output, CompleteOpts, ContentBlock, Context, LlmProvider, LlmResponse, Message,
     Role, StopReason, StreamEvent, ThinkingLevel, Usage,
@@ -30,8 +30,15 @@ struct AnthropicRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     thinking: Option<AnthropicThinking>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<AnthropicOutputConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
     stream: bool,
+}
+
+#[derive(Serialize)]
+struct AnthropicOutputConfig {
+    effort: &'static str,
 }
 
 #[derive(Serialize)]
@@ -333,7 +340,39 @@ fn supports_adaptive_thinking(model: &str) -> bool {
         || model.starts_with("claude-opus-5")
         || model.starts_with("claude-sonnet-4-6")
         || model.starts_with("claude-sonnet-5")
+        || model.starts_with("claude-haiku-5")
         || model.starts_with("claude-fable")
+        || model.starts_with("claude-mythos")
+}
+
+/// The `output_config.effort` for `level` (vikunja #2187), or `None` for a model
+/// that rejects the field. A level that the model does not have becomes the next
+/// lower one that it has.
+/// Source: <https://platform.claude.com/docs/en/build-with-claude/effort>.
+fn effort(model: &str, level: &ThinkingLevel) -> Option<&'static str> {
+    // The preview has no version number. It accepts what Claude 4.6 accepts.
+    let version = if model.contains("claude-mythos-preview") {
+        (4, 6)
+    } else {
+        claude_version(model)?
+    };
+    let first_version = if model.contains("opus") {
+        (4, 5)
+    } else if model.contains("haiku") {
+        (5, 5)
+    } else {
+        (4, 6)
+    };
+    if version < first_version {
+        return None;
+    }
+    Some(match level {
+        ThinkingLevel::Off | ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::XHigh if version >= (4, 7) => "xhigh",
+        ThinkingLevel::Max if version >= (4, 6) => "max",
+        ThinkingLevel::High | ThinkingLevel::XHigh | ThinkingLevel::Max => "high",
+    })
 }
 
 /// Output-token budget for an adaptive-thinking Claude model when the caller
@@ -489,15 +528,22 @@ fn build_request_with_cache(
         .filter_map(|(i, msg)| message_to_anthropic(msg, boundary_index == Some(i)))
         .collect();
 
-    let thinking_kind = if opts.thinking == ThinkingLevel::Off {
-        // Opus 5 enables adaptive thinking when the field is omitted, so an
+    let thinking_off = opts.thinking == ThinkingLevel::Off;
+    let thinking_kind = if thinking_off {
+        // Claude 5 enables adaptive thinking when the field is omitted, so an
         // explicit disabled value is required to honor the caller's intent.
-        // Later Opus models reject that value and always think.
-        (opts.model.starts_with("claude-opus-5") && !always_thinks(&opts.model))
+        // Most later models reject that value and always think.
+        (claude_version(&opts.model) >= Some((5, 0)) && !always_thinks(&opts.model))
             .then_some("disabled")
     } else {
         supports_adaptive_thinking(&opts.model).then_some("adaptive")
     };
+    // With thinking off, the model keeps its own effort. A model that cannot
+    // turn it off gets the lowest effort instead.
+    let output_config = (!thinking_off || always_thinks(&opts.model))
+        .then(|| effort(&opts.model, &opts.thinking))
+        .flatten()
+        .map(|effort| AnthropicOutputConfig { effort });
     let thinking = thinking_kind.map(|kind| AnthropicThinking {
         kind: kind.to_string(),
     });
@@ -517,6 +563,7 @@ fn build_request_with_cache(
         tools,
         messages,
         thinking,
+        output_config,
         temperature,
         stream: false,
     };
@@ -2247,6 +2294,104 @@ mod tests {
             let json = serde_json::to_value(build_request(&ctx, &opts)).unwrap();
             assert!(json.get("thinking").is_none(), "{model}");
             assert!(json.get("temperature").is_none(), "{model}");
+        }
+    }
+
+    fn thinking_fields(model: &str, thinking: ThinkingLevel) -> (Value, Value) {
+        let ctx = Context {
+            messages: vec![Message::user("hello")],
+            system: None,
+            tools: vec![],
+            stable_prefix_len: 0,
+        };
+        let opts = CompleteOpts {
+            model: model.to_string(),
+            thinking,
+            ..CompleteOpts::default()
+        };
+        let json = serde_json::to_value(build_request(&ctx, &opts)).unwrap();
+        (
+            json["thinking"]["type"].clone(),
+            json["output_config"]["effort"].clone(),
+        )
+    }
+
+    /// vikunja #2187: every level sent the same request.
+    #[test]
+    fn build_request_sends_the_thinking_level_as_effort() {
+        use ThinkingLevel::*;
+        let all = [
+            (Minimal, "low"),
+            (Low, "low"),
+            (Medium, "medium"),
+            (High, "high"),
+            (XHigh, "xhigh"),
+            (Max, "max"),
+        ];
+        for model in [
+            "claude-sonnet-5-6",
+            "claude-sonnet-5.6",
+            "claude-opus-5-6",
+            "claude-opus-5",
+            "claude-opus-4-7",
+            "claude-haiku-5-5",
+            "claude-fable-5",
+        ] {
+            for (level, effort) in &all {
+                assert_eq!(
+                    thinking_fields(model, level.clone()),
+                    (json!("adaptive"), json!(effort)),
+                    "{model} {level:?}"
+                );
+            }
+        }
+    }
+
+    /// A level that the model rejects becomes the next lower one it accepts.
+    #[test]
+    fn build_request_sends_only_effort_that_the_model_accepts() {
+        use ThinkingLevel::*;
+        for (model, level, effort) in [
+            ("claude-opus-4-6", XHigh, json!("high")),
+            ("claude-opus-4-6", Max, json!("max")),
+            ("claude-sonnet-4-6", XHigh, json!("high")),
+            ("claude-sonnet-4-6", Max, json!("max")),
+            ("claude-mythos-preview", XHigh, json!("high")),
+            ("claude-mythos-preview", Max, json!("max")),
+            ("claude-opus-4-5-20251101", Medium, json!("medium")),
+            ("claude-opus-4-5-20251101", Max, json!("high")),
+            ("claude-opus-4-1", High, Value::Null),
+            ("claude-sonnet-4-5", High, Value::Null),
+            ("claude-haiku-4-5", High, Value::Null),
+            ("some-other-model", High, Value::Null),
+        ] {
+            assert_eq!(
+                thinking_fields(model, level.clone()).1,
+                effort,
+                "{model} {level:?}"
+            );
+        }
+    }
+
+    /// "off" turns thinking off where the model allows it. The others think as
+    /// little as they can.
+    #[test]
+    fn build_request_turns_thinking_off_or_down() {
+        for (model, thinking, effort) in [
+            ("claude-sonnet-5-6", Value::Null, json!("low")),
+            ("claude-opus-5.5", Value::Null, json!("low")),
+            ("claude-fable-5", Value::Null, json!("low")),
+            ("claude-opus-5", json!("disabled"), Value::Null),
+            ("claude-sonnet-5", json!("disabled"), Value::Null),
+            ("claude-haiku-5-5", json!("disabled"), Value::Null),
+            ("claude-opus-4-8", Value::Null, Value::Null),
+            ("claude-haiku-4-5", Value::Null, Value::Null),
+        ] {
+            assert_eq!(
+                thinking_fields(model, ThinkingLevel::Off),
+                (thinking, effort),
+                "{model}"
+            );
         }
     }
 
