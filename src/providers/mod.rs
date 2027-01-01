@@ -431,6 +431,17 @@ impl LlmResponse {
         self
     }
 
+    /// True when the provider refused the request because of the monthly budget
+    /// of the API key (vikunja #2295). It comes with status 429, so it is also
+    /// `retryable`, but only another model can help: it may cost less.
+    pub fn budget_refused(&self) -> bool {
+        self.stop_reason == StopReason::Error
+            && self
+                .error_message
+                .as_deref()
+                .is_some_and(names_spent_budget)
+    }
+
     /// An error response classified as transient — safe to retry (#1240).
     pub fn retryable_error(msg: impl Into<String>) -> Self {
         LlmResponse {
@@ -552,6 +563,15 @@ pub async fn with_deadline<T>(
 /// — would only mask the bug.
 pub fn is_retryable_status(status: u16) -> bool {
     matches!(status, 408 | 429) || (500..600).contains(&status)
+}
+
+/// Whether an error text says that a request goes over the monthly budget of
+/// the API key. CheaperInference sends "This request would exceed the API key's
+/// monthly budget", with the type and status of a rate limit:
+/// <https://cheaperinference.com/docs#faq-key-limits>
+pub(crate) fn names_spent_budget(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("exceed") && message.contains("monthly budget")
 }
 
 /// Whether an HTTP status means the provider turned the request away before it
@@ -1798,6 +1818,21 @@ mod tests {
             "malformed bytes cannot be fixed by a retry"
         );
         assert_eq!(resp.stop_reason, StopReason::Error);
+    }
+
+    #[test]
+    fn only_the_monthly_budget_is_a_budget_refusal() {
+        for (message, refused) in [
+            (
+                "This request would exceed the API key's monthly budget",
+                true,
+            ),
+            ("Too many requests: 60 requests per minute exceeded", false),
+            ("API 529: overloaded", false),
+        ] {
+            let response = LlmResponse::retryable_error(message);
+            assert_eq!(response.budget_refused(), refused, "{message}");
+        }
     }
 
     #[test]

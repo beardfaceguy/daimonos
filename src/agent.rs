@@ -1320,7 +1320,10 @@ async fn run_inner(
                 u64::from(retries) + 1,
                 &attempt,
             );
-            if !attempt.retryable || retries >= config.provider_retry.max_attempts {
+            if !attempt.retryable
+                || attempt.budget_refused()
+                || retries >= config.provider_retry.max_attempts
+            {
                 break attempt;
             }
             total_usage = accumulate_usage(total_usage, attempt.usage.clone());
@@ -1713,9 +1716,13 @@ async fn run_inner(
             // back to the user, pause with a longer backoff and continue the
             // same turn. Bounded by `error_resume_budget`; once exhausted the
             // next error falls through to the terminal arm and surfaces
-            // exactly as before. Fatal errors (`retryable == false`) never
-            // enter this arm.
-            StopReason::Error if resp.retryable && error_resumes_used < error_resume_budget => {
+            // exactly as before. Fatal errors (`retryable == false`) and a
+            // spent budget (#2295) never enter this arm.
+            StopReason::Error
+                if resp.retryable
+                    && !resp.budget_refused()
+                    && error_resumes_used < error_resume_budget =>
+            {
                 error_resumes_used += 1;
                 // Reuse the provider-retry base so tests with a zero base stay
                 // instant; the 4x factor makes turn-level pauses (2s, 4s at
@@ -4413,6 +4420,65 @@ mod tests {
             "nudge restores alternation: {texts:?}"
         );
         assert!(texts[3].contains("PAGE 2"), "{texts:?}");
+    }
+
+    /// vikunja #2295: the same request cannot pass a spent budget, so it is not
+    /// sent again. A backup model can be cheaper, so the switch still happens.
+    #[tokio::test]
+    async fn a_budget_refusal_is_not_repeated_on_the_same_model() {
+        struct BudgetProbe {
+            seen: Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl LlmProvider for BudgetProbe {
+            async fn complete(&self, _ctx: &Context, opts: &CompleteOpts) -> LlmResponse {
+                self.seen.lock().unwrap().push(opts.model.clone());
+                if opts.model == "model-b" {
+                    end_turn_resp()
+                } else {
+                    LlmResponse::retryable_error(
+                        "API 429: This request would exceed the API key's monthly budget",
+                    )
+                }
+            }
+        }
+        for (chain, sent, stop_reason) in [
+            (vec![], vec!["model-a"], StopReason::Error),
+            (
+                vec!["model-a".to_string(), "model-b".to_string()],
+                vec!["model-a", "model-b"],
+                StopReason::EndTurn,
+            ),
+        ] {
+            let provider = BudgetProbe {
+                seen: Mutex::new(Vec::new()),
+            };
+            let config = AgentConfig {
+                opts: CompleteOpts {
+                    model: "model-a".into(),
+                    ..CompleteOpts::default()
+                },
+                provider_retry: ProviderRetryConfig {
+                    max_attempts: 2,
+                    base_delay: std::time::Duration::ZERO,
+                    failover_models: chain,
+                },
+                error_resume_budget: Some(2),
+                ..AgentConfig::default()
+            };
+
+            let dir = tempfile::tempdir().unwrap();
+            let result = run(
+                &provider,
+                shared(session_in(dir.path())),
+                vec![Message::user("hi")],
+                &config,
+            )
+            .await;
+
+            assert_eq!(provider.seen.lock().unwrap().clone(), sent);
+            assert_eq!(result.stop_reason, stop_reason);
+        }
     }
 
     /// Failover is opt-in: with no chain configured, behaviour is exactly the
