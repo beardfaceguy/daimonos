@@ -154,6 +154,8 @@ pub(crate) fn safe_provider_error_message(
         "Provider rejected the prompt because the context window was exceeded."
     } else if invalid_tool_history {
         "Provider rejected invalid tool-call history. Restart/reload the session or use /clear."
+    } else if crate::providers::names_spent_budget(&error) {
+        "Provider refused the request because it would exceed the API key's monthly budget."
     } else if error_has_http_status(&error, "402")
         || normalized.contains("insufficient credit")
         || normalized.contains("payment required")

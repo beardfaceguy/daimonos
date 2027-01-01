@@ -9217,6 +9217,13 @@ mod tests {
         assert_eq!(
             safe_provider_error_message(
                 false,
+                Some("API 429 Too Many Requests: {\"error\":{\"type\":\"rate_limit_error\",\"message\":\"This request would exceed the API key's monthly budget\"}}")
+            ),
+            "Provider refused the request because it would exceed the API key's monthly budget."
+        );
+        assert_eq!(
+            safe_provider_error_message(
+                false,
                 Some(
                     "openrouter 402 Payment Required: {\"error\":{\"message\":\"Insufficient credits. Add more using https://openrouter.ai/settings/credits\",\"code\":402}}"
                 )

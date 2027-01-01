@@ -7,6 +7,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- A request that the provider refuses because of the API key's monthly budget
+  is no longer sent again. CheaperInference answers it with status 429, like a
+  rate limit, so Daimonos sent it 9 times before the run ended. A configured
+  backup model is still tried. ACP and the TUI now name the budget instead of a
+  rate limit (vikunja #2295).
+
 ## [0.2.8] - 2026-12-31
 
 ### Added
